@@ -26,6 +26,11 @@ const struct nna_be *nn_engine_backend(void);
 /* load a model from memory (copied; 64-byte aligned inside). rec ids for nnaeng's W cache are
  * assigned here, unique over every model in the process. NULL + message on stderr on error. */
 struct ogx *ogx_load(const uint8_t *file, long size);
+/* the same without the copy: buf (from ogx_alloc_blob(size)) becomes the model's and is released by ogx_free,
+ * also when the load fails. Read the file straight into it to avoid holding the model twice at load. */
+struct ogx *ogx_load_owned(uint8_t *buf, long size);
+uint8_t *ogx_alloc_blob(long size);		/* page-aligned anonymous mapping, NULL on failure */
+void ogx_free_blob(uint8_t *buf, long size);	/* for a buffer that was not handed to ogx_load_owned */
 void ogx_free(struct ogx *m);
 
 int ogx_ntensors(const struct ogx *m);
@@ -37,7 +42,9 @@ int ogx_is_input(const struct ogx *m, int t);	/* tensor flag bit 0 */
 void ogx_tensor_info(const struct ogx *m, int t, char name[32], int *rank, int dims[6], int *dtype, float *scale, int *zp);
 int ogx_is_output(const struct ogx *m, int t);	/* tensor flag bit 1: a model output */
 
-/* run the model. in: the input tensor's bytes (HWC). be NULL: the CPU reference conv. check != 0:
+/* After the first successful run with a backend and check == 0, the raw conv weights are released (the NNA
+ * keeps its own copy): later runs must also use a backend without check (OGX_KEEP_W=1 disables the release).
+ * run the model. in: the input tensor's bytes (HWC). be NULL: the CPU reference conv. check != 0:
  * with a backend, also run the CPU conv and compare the sums. 0 on success. */
 /* dense convs on the CPU engine through conv_mxu2 (exact int32 sums; the SIMD kernel when built -DOGX_MXU2) */
 void ogx_use_mxu2(int on);

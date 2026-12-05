@@ -65,19 +65,27 @@ static void report_timing(struct ogx *m)
 		arena >> 10, sum >> 10);
 }
 
-static uint8_t *slurp(const char *p, long *n)
+/* model = 1: read into an ogx_alloc_blob mapping for ogx_load_owned (no second copy at load); otherwise malloc
+ * (ogxmulti includes this file and free()s what slurp returns) */
+static uint8_t *slurp_as(const char *p, long *n, int model)
 {
 	FILE *f = fopen(p, "rb");
-	uint8_t *b;
+	uint8_t *b = NULL;
 
-	if (!f || fseek(f, 0, SEEK_END) || (*n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET))
+	if (!f)
 		return NULL;
-	b = malloc((size_t)*n + 1);
-	if (!b || fread(b, 1, (size_t)*n, f) != (size_t)*n)
+	if (fseek(f, 0, SEEK_END) || (*n = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) ||
+	    !(b = model ? ogx_alloc_blob(*n) : malloc((size_t)*n + 1)) || fread(b, 1, (size_t)*n, f) != (size_t)*n) {
+		if (b)
+			model ? ogx_free_blob(b, *n) : free(b);
+		fclose(f);
 		return NULL;
+	}
 	fclose(f);
 	return b;
 }
+
+static uint8_t *slurp(const char *p, long *n) { return slurp_as(p, n, 0); }
 
 #ifndef OGX_NO_MAIN
 int main(int argc, char **argv)
@@ -104,10 +112,10 @@ int main(int argc, char **argv)
 	}
 	if (engine_init(eng, &be, &bp))
 		return 1;
-	uint8_t *f = slurp(argv[ai], &n), *img = slurp(argv[ai + 1], &ni);
+	uint8_t *f = slurp_as(argv[ai], &n, 1), *img = slurp(argv[ai + 1], &ni);
 	struct ogx *m;
 
-	if (!f || !img || !(m = ogx_load(f, n)))
+	if (!f || !img || !(m = ogx_load_owned(f, n)))	/* f is the model's from here */
 		return 1;
 	int tin = 0;
 

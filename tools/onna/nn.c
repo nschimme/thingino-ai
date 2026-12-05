@@ -106,16 +106,22 @@ int nn_engine_open(const char *eng)
 	return 0;
 }
 
-struct nn *nn_load_mem(const void *blob, size_t size)
+/* owned != NULL: the 64-byte aligned buffer becomes the model's (no copy; freed on failure too) */
+static struct nn *load_impl(const void *blob, size_t size, uint8_t *owned)
 {
 	struct nn *h;
 	int nin = 0;
 
-	if (!blob || !size)
+	if (!blob || !size) {
+		ogx_free_blob(owned, (long)size);
 		return NULL;
+	}
 	lock();
 	h = calloc(1, sizeof(*h));
-	h->m = h ? ogx_load(blob, (long)size) : NULL;
+	if (!h)
+		ogx_free_blob(owned, (long)size);
+	else
+		h->m = owned ? ogx_load_owned(owned, (long)size) : ogx_load(blob, (long)size);
 	if (h && h->m) {
 		h->in = -1;
 		for (int t = 0; t < ogx_ntensors(h->m); t++) {
@@ -136,31 +142,33 @@ struct nn *nn_load_mem(const void *blob, size_t size)
 	return h;
 }
 
+struct nn *nn_load_mem(const void *blob, size_t size)
+{
+	return load_impl(blob, size, NULL);
+}
+
 struct nn *nn_load(const char *path)
 {
 	FILE *f = fopen(path, "rb");
 	long n;
 	uint8_t *b;
-	struct nn *h;
 
 	if (!f) {
 		fprintf(stderr, "nn: cannot open %s\n", path);
 		return NULL;
 	}
-	if (fseek(f, 0, SEEK_END) || (n = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) || !(b = malloc((size_t)n))) {
+	if (fseek(f, 0, SEEK_END) || (n = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) || !(b = ogx_alloc_blob(n))) {
 		fclose(f);
 		fprintf(stderr, "nn: cannot read %s\n", path);
 		return NULL;
 	}
 	if (fread(b, 1, (size_t)n, f) != (size_t)n) {
 		fprintf(stderr, "nn: short read of %s\n", path);
-		free(b), fclose(f);
+		ogx_free_blob(b, n), fclose(f);
 		return NULL;
 	}
 	fclose(f);
-	h = nn_load_mem(b, (size_t)n);
-	free(b);
-	return h;
+	return load_impl(b, (size_t)n, b);	/* read straight into the model's buffer: the file is held once */
 }
 
 void nn_free(struct nn *h)

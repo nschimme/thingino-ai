@@ -4,10 +4,14 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
+#define _GNU_SOURCE		/* MAP_ANONYMOUS (the model blob is an anonymous mapping: see ogx_alloc_blob) */
+#define _DARWIN_C_SOURCE	/* the same on a macOS host build */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/mman.h>
 #include "ogx.h"
 #include "conv_mxu2.h"
 
@@ -66,6 +70,9 @@ struct oop {
 	struct mx2conv mx;	/* conv_mxu2: prepared weights (made on first use) */
 	int mx_state;		/* 0 not tried, 1 ready, -1 this conv stays on conv_cpu */
 	int8_t *w2;		/* im2col weights (oc x kh*kw*ic) when the engine runs this conv as a 1x1 over im2col pixels */
+	int has_rec;		/* holds an nnaeng W-cache record (nd.wq may be NULL after drop_weights) */
+	int im2col;		/* runs as a 1x1 over im2col pixels (w2 may be freed after drop_weights) */
+	long wbytes;		/* size of the raw weight blob at w */
 #ifdef ONNA_MXU3
 	struct nna_vrq *vrq;	/* per 32-oc block, for the MXU3 requant (made on first use) */
 #endif
@@ -88,6 +95,8 @@ struct ogx {
 	long smax;
 	uint8_t *cols;		/* im2col scratch (pixel stride 32) for the stem-like convs */
 	long cols_max;
+	int wdropped;		/* raw conv weights released after the first NNA run (drop_weights) */
+	long bufsize;		/* the blob mapping (ogx_alloc_blob) */
 };
 
 static double now_ms(void);
@@ -195,7 +204,7 @@ void ogx_free(struct ogx *m)
 	if (!m)
 		return;
 	for (int i = 0; m->op && i < m->no; i++)
-		if (m->op[i].type == T_CONV && m->op[i].nd.wq) {	/* nd.wq is set together with the rec */
+		if (m->op[i].type == T_CONV && m->op[i].has_rec) {
 			nna_rec_free(m->op[i].nd.rec);
 			rec_used[m->op[i].nd.rec] = 0;
 		}
@@ -208,7 +217,8 @@ void ogx_free(struct ogx *m)
 	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
 #endif
-	free(m->t), free(m->op), free(m->buf);
+	free(m->t), free(m->op);
+	ogx_free_blob(m->buf, m->bufsize);	/* also fine over the holes drop_weights left */
 	free(m);
 }
 
@@ -241,7 +251,7 @@ static void pix32_select(struct ogx *m)
 
 				if (ok[y] && (o->oc != 16 || o->act == A_HEAD))
 					ok[y] = 0, ch = 1;
-				if (ok[x] && o->w2)
+				if (ok[x] && o->im2col)
 					ok[x] = 0, ch = 1;
 			} else if (o->type == T_ADD) {
 				int all = ok[o->out[0]];
@@ -275,24 +285,53 @@ static void pix32_select(struct ogx *m)
 
 void ogx_use_pix32(int on) { g_pix32 = on; }
 
+/* The blob lives in an anonymous mapping, not the heap, so that drop_weights can hand whole pages back with munmap:
+ * uClibc's madvise is a stub (ENOSYS on the T41 build), and heap pages cannot be returned piecewise anyway. */
+uint8_t *ogx_alloc_blob(long size)
+{
+	void *p;
+
+	if (size <= 0)
+		return NULL;
+	p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return p == MAP_FAILED ? NULL : p;
+}
+
+void ogx_free_blob(uint8_t *b, long size)
+{
+	if (b && size > 0)
+		munmap(b, (size_t)size);
+}
+
 struct ogx *ogx_load(const uint8_t *f, long size)
+{
+	uint8_t *b;
+
+	if (size < 64 || !(b = ogx_alloc_blob(size))) {
+		fprintf(stderr, "ogx: not an OGX version 1 file\n");
+		return NULL;
+	}
+	memcpy(b, f, (size_t)size);
+	return ogx_load_owned(b, size);
+}
+
+struct ogx *ogx_load_owned(uint8_t *f, long size)
 {
 	struct ogx *m = calloc(1, sizeof(*m));
 	uint64_t ot, oo, ob;
 	uint32_t nb;
 
-	if (!m)
+	if (!m) {
+		ogx_free_blob(f, size);
 		return NULL;
-	if (size < 64 || memcmp(f, "OGX1", 4) || rd32(f + 4) != 1)
+	}
+	m->buf = f, m->bufsize = size;	/* owned from here: ogx_free (also on the error path) unmaps it */
+	if (((uintptr_t)f & 63) || size < 64 || memcmp(f, "OGX1", 4) || rd32(f + 4) != 1)
 		ERR("not an OGX version 1 file");
 	if (rd32(f + 8) > OGX_MAXOBJ || rd32(f + 12) > OGX_MAXOBJ || rd32(f + 16) > OGX_MAXOBJ)
 		ERR("table sizes out of range");
 	m->nt = (int)rd32(f + 8), m->no = (int)rd32(f + 12), nb = rd32(f + 16);
 	ot = rd64(f + 24), oo = rd64(f + 32), ob = rd64(f + 40);
-	if (posix_memalign((void **)&m->buf, 64, (size_t)size))
-		ERR("out of memory");
-	memcpy(m->buf, f, (size_t)size);
-	f = m->buf;
 	if (ot > (uint64_t)size || oo > (uint64_t)size || ob > (uint64_t)size || (uint64_t)m->nt * TENSOR_SZ > (uint64_t)size - ot ||
 	    (uint64_t)m->no * OP_SZ > (uint64_t)size - oo || 16ull * nb > (uint64_t)size - ob)
 		ERR("tables out of range");
@@ -391,6 +430,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 
 			if (rec < 0)
 				ERR("more than %d convs alive in the process (nnaeng's W cache)", NNA_MAXREC);
+			o->has_rec = 1, o->wbytes = (long)bsz[0];
 			o->nd = (struct nna_node){ .rec = rec, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
 						   .kw = (int)o->kw, .stride = (int)o->stride, .pad = (int)o->pad,
 						   .padval = o->padval, .pad_x = o->attr[0], .dw = o->groups > 1, .wq = (int8_t *)(uintptr_t)o->w };
@@ -409,7 +449,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 						for (uint32_t k = 0; k < o->ic; k++)
 							o->w2[(long)c * n + t * o->ic + k] = ((const int8_t *)o->w)[((long)t * o->oc + c) * o->ic + k];
 				o->nd.kh = o->nd.kw = 1, o->nd.stride = 1, o->nd.pad = 0, o->nd.pad_x = 0, o->nd.ic = n;
-				o->nd.wq = o->w2;
+				o->nd.wq = o->w2, o->im2col = 1;
 				if (tpx(&m->t[o->out[0]]) * 32 > m->cols_max)
 					m->cols_max = tpx(&m->t[o->out[0]]) * 32;
 			}
@@ -665,7 +705,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	int xps = tps(x);
 	int sH = H, sW = W, sC = C, sps = xps;
 
-	if (be && o->w2) {		/* im2col: pixel (oy, ox) = its window, taps (ky, kx) major, channel minor, padval outside */
+	if (be && o->im2col) {		/* im2col: pixel (oy, ox) = its window, taps (ky, kx) major, channel minor, padval outside */
 		int n = (int)(o->kh * o->kw * o->ic);
 
 		int kwc = (int)o->kw * C;
@@ -906,8 +946,42 @@ double ogx_op_info(const struct ogx *m, int i, int *type, int *act, int *oc)
 
 void ogx_arena_info(const struct ogx *m, long *arena, long *sum) { *arena = m->arena_bytes, *sum = m->sum_bytes; }
 
+/* After the first NNA run every conv's weights sit in nnaeng's W cache in the engine's own layout, and the
+ * NNA path never reads the raw int8 blobs again (the requant uses B/Fl/T/tables, which stay). Unmap their pages
+ * (the model's largest part: yoloxt 4.4 of 4.9 MB) and free the im2col copies, as onnaq does after its first
+ * frame (thingino-ai #77). A stray read afterwards faults instead of seeing zeros. Afterwards only NNA runs
+ * without -c are allowed; OGX_KEEP_W=1 keeps the weights. */
+static void drop_weights(struct ogx *m)
+{
+	long pg = sysconf(_SC_PAGESIZE), freed = 0;
+
+	if (pg <= 0 || getenv("OGX_KEEP_W"))
+		return;
+	for (int i = 0; i < m->no; i++) {
+		struct oop *o = &m->op[i];
+		uintptr_t a, e;
+
+		if (o->type != T_CONV || !o->w)
+			continue;
+		a = ((uintptr_t)o->w + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1);	/* whole pages inside the blob */
+		e = ((uintptr_t)o->w + (uintptr_t)o->wbytes) & ~((uintptr_t)pg - 1);
+		if (e > a && !munmap((void *)a, e - a))
+			freed += (long)(e - a);
+		if (o->w2)
+			freed += (long)o->oc * o->nd.ic, free(o->w2), o->w2 = NULL;
+		o->nd.wq = NULL;	/* nnaeng serves this rec from its cache (nnaeng.c: a caller may drop wq) */
+	}
+	m->wdropped = 1;
+	if (getenv("OGX_VERBOSE"))
+		fprintf(stderr, "ogx: released %ld KB of raw weights after the first NNA run\n", freed >> 10);
+}
+
 int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check)
 {
+	if (m->wdropped && (!be || check)) {
+		fprintf(stderr, "ogx: the raw weights were released after the first NNA run: CPU / -c runs need OGX_KEEP_W=1\n");
+		return -1;
+	}
 	for (int t = 0; t < m->nt; t++)
 		if (m->t[t].flags & 1) {
 			memcpy(m->t[t].data, in, (size_t)m->t[t].bytes);
@@ -922,6 +996,8 @@ int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check
 			m->ms[i] += now_ms() - t0;
 	}
 	m->runs += m->ms != NULL;
+	if (be && !check && !m->wdropped)
+		drop_weights(m);
 	return 0;
 }
 
