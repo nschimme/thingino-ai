@@ -70,9 +70,11 @@ struct oop {
 	struct mx2conv mx;	/* conv_mxu2: prepared weights (made on first use) */
 	int mx_state;		/* 0 not tried, 1 ready, -1 this conv stays on conv_cpu */
 	int8_t *w2;		/* im2col weights (oc x kh*kw*ic) when the engine runs this conv as a 1x1 over im2col pixels */
-	int has_rec;		/* holds an nnaeng W-cache record (nd.wq may be NULL after drop_weights) */
-	int im2col;		/* runs as a 1x1 over im2col pixels (w2 may be freed after drop_weights) */
+	int has_rec;		/* holds an nnaeng W-cache record (nd.wq may be NULL after drop_op) */
+	int im2col;		/* runs as a 1x1 over im2col pixels (w2 may be freed after drop_op) */
 	long wbytes;		/* size of the raw weight blob at w */
+	int wblob;		/* its blob index (the writer shares identical blobs between ops) */
+	int wdone;		/* this conv's W is cached by nnaeng and its blob reference dropped */
 #ifdef ONNA_MXU3
 	struct nna_vrq *vrq;	/* per 32-oc block, for the MXU3 requant (made on first use) */
 #endif
@@ -95,8 +97,11 @@ struct ogx {
 	long smax;
 	uint8_t *cols;		/* im2col scratch (pixel stride 32) for the stem-like convs */
 	long cols_max;
-	int wdropped;		/* raw conv weights released after the first NNA run (drop_weights) */
+	int wdropped;		/* some raw conv weights released (drop_op, from the first NNA run) */
 	long bufsize;		/* the blob mapping (ogx_alloc_blob) */
+	int *wref;		/* per blob: convs whose W is not cached yet (drop_op unmaps a weight blob at 0) */
+	long wfreed;		/* bytes released so far */
+	int wreported;
 };
 
 static double now_ms(void);
@@ -217,8 +222,8 @@ void ogx_free(struct ogx *m)
 	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
 #endif
-	free(m->t), free(m->op);
-	ogx_free_blob(m->buf, m->bufsize);	/* also fine over the holes drop_weights left */
+	free(m->t), free(m->op), free(m->wref);
+	ogx_free_blob(m->buf, m->bufsize);	/* also fine over the holes drop_op left */
 	free(m);
 }
 
@@ -285,7 +290,7 @@ static void pix32_select(struct ogx *m)
 
 void ogx_use_pix32(int on) { g_pix32 = on; }
 
-/* The blob lives in an anonymous mapping, not the heap, so that drop_weights can hand whole pages back with munmap:
+/* The blob lives in an anonymous mapping, not the heap, so that drop_op can hand whole pages back with munmap:
  * uClibc's madvise is a stub (ENOSYS on the T41 build), and heap pages cannot be returned piecewise anyway. */
 uint8_t *ogx_alloc_blob(long size)
 {
@@ -430,7 +435,7 @@ struct ogx *ogx_load_owned(uint8_t *f, long size)
 
 			if (rec < 0)
 				ERR("more than %d convs alive in the process (nnaeng's W cache)", NNA_MAXREC);
-			o->has_rec = 1, o->wbytes = (long)bsz[0];
+			o->has_rec = 1, o->wbytes = (long)bsz[0], o->wblob = bi[0];
 			o->nd = (struct nna_node){ .rec = rec, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
 						   .kw = (int)o->kw, .stride = (int)o->stride, .pad = (int)o->pad,
 						   .padval = o->padval, .pad_x = o->attr[0], .dw = o->groups > 1, .wq = (int8_t *)(uintptr_t)o->w };
@@ -471,6 +476,11 @@ struct ogx *ogx_load_owned(uint8_t *f, long size)
 		ERR("out of memory");
 	if (m->smax && !(m->S = malloc(sizeof(int32_t) * (size_t)m->smax)))
 		ERR("out of memory");
+	if (!(m->wref = calloc((size_t)nb + 1, sizeof(int))))
+		ERR("out of memory");
+	for (int i = 0; i < m->no; i++)
+		if (m->op[i].type == T_CONV && m->op[i].w)
+			m->wref[m->op[i].wblob]++;
 	return m;
 fail:
 	ogx_free(m);
@@ -946,38 +956,35 @@ double ogx_op_info(const struct ogx *m, int i, int *type, int *act, int *oc)
 
 void ogx_arena_info(const struct ogx *m, long *arena, long *sum) { *arena = m->arena_bytes, *sum = m->sum_bytes; }
 
-/* After the first NNA run every conv's weights sit in nnaeng's W cache in the engine's own layout, and the
- * NNA path never reads the raw int8 blobs again (the requant uses B/Fl/T/tables, which stay). Unmap their pages
- * (the model's largest part: yoloxt 4.4 of 4.9 MB) and free the im2col copies, as onnaq does after its first
- * frame (thingino-ai #77). A stray read afterwards faults instead of seeing zeros. Afterwards only NNA runs
- * without -c are allowed; OGX_KEEP_W=1 keeps the weights. */
-static void drop_weights(struct ogx *m)
+/* Once a conv has run on the NNA its weights sit in nnaeng's W cache in the engine's own layout, and the NNA
+ * path never reads its raw int8 blob again (the requant uses B/Fl/T/tables, which stay). During the first NNA
+ * run (no -c) each conv's blob pages are unmapped right after the conv, once no later conv shares the blob, so
+ * the raw weights and the cache never coexist in full (yoloxt: 4.4 of 4.9 MB); the im2col copies are freed too.
+ * As onnaq does after its first frame (thingino-ai #77). A stray read afterwards faults instead of seeing zeros.
+ * Afterwards only NNA runs without -c are allowed; OGX_KEEP_W=1 keeps the weights. */
+static void drop_op(struct ogx *m, struct oop *o)
 {
-	long pg = sysconf(_SC_PAGESIZE), freed = 0;
+	long pg = sysconf(_SC_PAGESIZE);
 
-	if (pg <= 0 || getenv("OGX_KEEP_W"))
+	if (o->type != T_CONV || !o->w || o->wdone || pg <= 0)
 		return;
-	for (int i = 0; i < m->no; i++) {
-		struct oop *o = &m->op[i];
-		uintptr_t a, e;
+	o->wdone = 1, m->wdropped = 1;
+	if (o->w2)
+		m->wfreed += (long)o->oc * o->nd.ic, free(o->w2), o->w2 = NULL;
+	o->nd.wq = NULL;	/* nnaeng serves this rec from its cache (nnaeng.c: a caller may drop wq) */
+	if (--m->wref[o->wblob] == 0) {		/* no conv left that still needs this blob uploaded */
+		uintptr_t a = ((uintptr_t)o->w + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1);	/* whole pages inside it */
+		uintptr_t e = ((uintptr_t)o->w + (uintptr_t)o->wbytes) & ~((uintptr_t)pg - 1);
 
-		if (o->type != T_CONV || !o->w)
-			continue;
-		a = ((uintptr_t)o->w + (uintptr_t)pg - 1) & ~((uintptr_t)pg - 1);	/* whole pages inside the blob */
-		e = ((uintptr_t)o->w + (uintptr_t)o->wbytes) & ~((uintptr_t)pg - 1);
 		if (e > a && !munmap((void *)a, e - a))
-			freed += (long)(e - a);
-		if (o->w2)
-			freed += (long)o->oc * o->nd.ic, free(o->w2), o->w2 = NULL;
-		o->nd.wq = NULL;	/* nnaeng serves this rec from its cache (nnaeng.c: a caller may drop wq) */
+			m->wfreed += (long)(e - a);
 	}
-	m->wdropped = 1;
-	if (getenv("OGX_VERBOSE"))
-		fprintf(stderr, "ogx: released %ld KB of raw weights after the first NNA run\n", freed >> 10);
 }
 
 int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check)
 {
+	int keep_w = getenv("OGX_KEEP_W") != NULL;
+
 	if (m->wdropped && (!be || check)) {
 		fprintf(stderr, "ogx: the raw weights were released after the first NNA run: CPU / -c runs need OGX_KEEP_W=1\n");
 		return -1;
@@ -992,12 +999,14 @@ int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check
 
 		if ((m->op[i].type == T_CONV ? run_conv(m, i, be, check) : run_copy(m, i, be, check)))
 			return -1;
+		if (be && !check && keep_w == 0 && m->op[i].type == T_CONV)
+			drop_op(m, &m->op[i]);
 		if (m->ms)
 			m->ms[i] += now_ms() - t0;
 	}
 	m->runs += m->ms != NULL;
-	if (be && !check && !m->wdropped)
-		drop_weights(m);
+	if (m->wdropped && !m->wreported && getenv("OGX_VERBOSE"))
+		m->wreported = 1, fprintf(stderr, "ogx: released %ld KB of raw weights during the first NNA run\n", m->wfreed >> 10);
 	return 0;
 }
 
