@@ -109,8 +109,16 @@ int main(int argc, char **argv)
 
 	if (!f || !img || !(m = ogx_load(f, n)))
 		return 1;
-	if (ni != ogx_tensor_bytes(m, 0)) {
-		fprintf(stderr, "ogx: input is %ld bytes, the model wants %ld\n", ni, ogx_tensor_bytes(m, 0));
+	int tin = 0;
+
+	while (tin < ogx_ntensors(m) && !ogx_is_input(m, tin))
+		tin++;
+	if (tin == ogx_ntensors(m)) {
+		fprintf(stderr, "ogx: the model has no input tensor (flag bit 0)\n");
+		return 1;
+	}
+	if (ni != ogx_tensor_bytes(m, tin)) {	/* the input tensor by its flag, as ogx_run copies it */
+		fprintf(stderr, "ogx: input is %ld bytes, the model wants %ld\n", ni, ogx_tensor_bytes(m, tin));
 		return 1;
 	}
 	if (nrun < 1)

@@ -10,6 +10,10 @@
 #                                         PYTHONPATH=dir-with-onnx,onnxruntime,PIL]
 #   Calibrates once (scale table saved, shared by every cut and by evalsim.py --scales).
 set -eu
+# a failing step must fail the gate: without pipefail `step | grep ...` takes grep's status, and
+# a convert.py --strict or ogx_cmp assertion failure still ended in GATE OK. Readers in pipelines
+# read their whole input (no grep -q / head), so pipefail never sees a SIGPIPE from an early exit.
+set -o pipefail
 ONNX=$1; CAL=$2; EVAL=$3
 ACT=${ACT:-pwl}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -73,12 +77,12 @@ PY
 	make -s -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogxmulti
 	for E in cpu oracle; do
 		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 2
-		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | grep -q "interleaved x3: 0 outputs differ" || { echo "ogxmulti $E FAILED"; exit 1; }
+		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | grep "interleaved x3: 0 outputs differ" >/dev/null || { echo "ogxmulti $E FAILED"; exit 1; }
 	done
 	# the nn_* API (nn.h): descriptions, outputs == ogx.h, bad input fails cleanly, interleaved, reloads
 	make -s -B -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" nntest
 	for E in cpu mxu2-ref oracle; do
-		"$ONNA/nntest" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest $E FAILED"; exit 1; }
+		"$ONNA/nntest" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 1 | grep "nntest ok" >/dev/null || { echo "nntest $E FAILED"; exit 1; }
 	done
 	echo "nntest ok (cpu, oracle)"
 	# corrupted blobs (truncations, bad magic, bit flips) under ASan + UBSan: refused or loaded, never a crash or a leak

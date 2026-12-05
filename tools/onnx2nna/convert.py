@@ -480,7 +480,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
     worst = {'conv': (0, ''), 'add': (0, '')}
     wq_err, e2e, nclip, bad_copy = [], 0, 0, 0
     sq, cs = [], []
-    head_worst, head_sq = 0.0, []
+    head_worst, head_excess, head_sq = 0.0, -1.0, []
     for i, img in enumerate(imgs):
         v = ogx.run(model, {0: img})
         T = lambda name: model.tensors[idx[name]]
@@ -496,6 +496,9 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
                 s_acc = T(nd.ins[0]).scale * sw
                 e = np.abs(v[idx[nd.out]].astype(np.float64) - yw) / s_acc
                 head_worst = max(head_worst, float(e.max()))
+                # the golden is float32: f32(S + B) and the f32 multiply by Fl each round by up to
+                # 2^-24 relative, so allow 0.5 (bias rounding) + 2^-22 |y / s_acc| per element
+                head_excess = max(head_excess, float((e - 0.5 - 2.0 ** -22 * np.abs(yw) / s_acc).max()))
                 f = ref[nd.out][i].transpose(1, 2, 0)
                 head_sq.append(10 * np.log10((f ** 2).sum() / max(((f - v[idx[nd.out]]) ** 2).sum(), 1e-12)))
                 continue
@@ -549,7 +552,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
           f'({worst["add"][1]}); copy ops differing from their integer definition: {bad_copy}')
     if head_sq:
         print(f'head convs (float output): worst |golden - float conv with the same quantized weights| = {head_worst:.3f} s_acc '
-              f'(bias rounding gives <= 0.5); head output SQNR vs float, worst {min(head_sq):.1f} dB')
+              f'(bias rounding <= 0.5 plus float32 rounding: excess over that bound {head_excess:.4f}); head output SQNR vs float, worst {min(head_sq):.1f} dB')
     print('int8 weight quantization alone (accuracy track), worst 3: ' +
           ', '.join(f'{e:.1f} {"/".join(nme.split("/")[-3:-1]) or nme}' for e, nme in wq_err[:3]) + ' LSB')
     if sq:
@@ -565,7 +568,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
     if strict:
         if any(n.kind in ('slice', 'concat', 'avgpool', 'maxpool', 'resize') for n in nodes):
             assert shared, 'the cut has copy ops but the class report is empty (scale file without class data?)'
-        assert head_worst <= 0.51, f'head float output off by {head_worst} s_acc'
+        assert head_excess <= 0.01, f'head float output off by {head_worst} s_acc ({head_excess} over the bias + float32 bound)'
         assert worst['conv'][0] <= 1.05 and worst['add'][0] <= 1.0 and bad_copy == 0, 'per-layer assertions failed'
     return worst['conv'][0]
 

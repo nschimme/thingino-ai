@@ -5,6 +5,10 @@
 # convert --strict (clamp-chain fusion, ReLU/linear tables, pad_x, depthwise, ConvTranspose), C cpu and NNA oracle
 # == golden, the C anchor decode == Python. Needs tools/onna/ogx built with ORACLE=1 (gate.sh does that).
 set -eu
+# a failing step must fail the gate: without pipefail `step | grep ...` takes grep's status, and
+# a convert.py --strict or ogx_cmp assertion failure still ended in GATE OK. Readers in pipelines
+# read their whole input (no grep -q / head), so pipefail never sees a SIGPIPE from an early exit.
+set -o pipefail
 ONNX=$1; CONF=$2; CAL=$3; EVAL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 ONNA=$HERE/../onna
@@ -34,14 +38,14 @@ echo "qsum deterministic: $(sha256sum < "$W/yq.ogx" | cut -c1-16)"
 for E in cpu mxu2-ref oracle; do
 	python3 -I "$HERE/ogx_cmp.py" -e $E "$W/yq.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 done
-"$ONNA/nntest" -e cpu "$W/img.rgb" "$W/yq.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest qsum FAILED"; exit 1; }
-if [ -n "${FULL:-}" ]; then "$ONNA/nntest" -e cpu -F "$W/img.rgb" "$W/yq.ogx" 2>&1 | grep -E "fuzz:|no crash" | head -n 1; fi
+"$ONNA/nntest" -e cpu "$W/img.rgb" "$W/yq.ogx" 2>&1 | tail -n 1 | grep "nntest ok" >/dev/null || { echo "nntest qsum FAILED"; exit 1; }
+if [ -n "${FULL:-}" ]; then "$ONNA/nntest" -e cpu -F "$W/img.rgb" "$W/yq.ogx" 2>&1 | grep -E "fuzz:|no crash" | sed -n 1p; fi
 for E in cpu mxu2-ref; do
-	"$ONNA/nntest" -e $E "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest $E FAILED"; exit 1; }
+	"$ONNA/nntest" -e $E "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep "nntest ok" >/dev/null || { echo "nntest $E FAILED"; exit 1; }
 done
 echo "nntest ok (yoloxn: cpu, mxu2-ref)"
 # the T31 conv backend's algorithm (im2col, the 128 * sum(w) fold, padding) against a naive conv; the SIMD kernel itself runs on the board
-make -s -B -C "$ONNA" mx2test && "$ONNA/mx2test" 1500 | grep -q " 0 differ" || { echo "mx2test FAILED"; exit 1; }
+make -s -B -C "$ONNA" mx2test && "$ONNA/mx2test" 1500 | grep " 0 differ" >/dev/null || { echo "mx2test FAILED"; exit 1; }
 echo "mx2test ok (portable)"
 # the model package (#2367 layout): build, then verify = SHA256SUMS, byte-identical rebuild from source/ + convert.json, golden through nn_load
 LICENSE_FILE=${LICENSE_FILE:-/usr/share/common-licenses/Apache-2.0}
