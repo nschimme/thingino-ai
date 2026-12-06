@@ -77,6 +77,13 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   concats (~21), and the per-op overhead. To reach 150 ms we need -94 ms: removing the whole remaining strip requant would give 37, so B2 (dot) plus the
   depthwise/fill work must deliver at least ~57 ms more, i.e. the dot kernel must get about 45% faster. That is a stretch (ojzdl does all its 1x1 convs,
   requant included, in ~62 ms). A realistic outcome is ~180-200 ms (1.8-2x ojzdl); say so to the owner before spending weeks on it.
+  **Clean `-TT` (raptor stopped, 244.4 ms = `-T`), by class:** depthwise 62.4 ms (37 ops; ojzdl 16.5), 1x1 ic 33-64 50.0 (29), ic <= 32 38.6 (15), ic 65-128
+  30.9 (18), ic > 128 21.9 (11), stem 23.0, add 7.0, float head convs 5.6, concat 4.7. ojzdl re-timed in the same state: 100.9 min / 102.1 avg. yolov9 `-c` 139/139
+  convs 0 differ, heads md5-identical to the pre-stem-fusion binary.
+  **Tried and dropped: depthwise stage 2 on the vector path** (the fitted map in `dw_finish`, the lane permutation folded into the last SHUFV control, the
+  requant constants hoisted out of the pixel loop; exact, `mx2test` 1273 fused-depthwise cases 0 differ on the v3): 245 -> 245 ms. The depthwise time is
+  not its requant; it is the per-pixel / per-tap-pair work (scalar tap pointer setup, one asm statement per pair with 14 instructions for 32 MACs).
+  The next depthwise lever is that loop: several pixels per call with the weights kept in registers across pixels.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
   fixed `perm` into the last SHUFV control, then B2.
   Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
