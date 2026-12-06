@@ -33,8 +33,6 @@ tools/onna/oracle/nnaoracle.c
 tools/onna/oracle/nnaoracle.o
 tools/ogx/ogxdec
 tools/ogx/ogxdec.mips
-tools/ogx/ogxdec5
-tools/ogx/ogxdec5.mips
 tools/ogx/ogxmulti
 tools/ogx/ogxmulti.mips
 tools/ojzdl/headtest.mips

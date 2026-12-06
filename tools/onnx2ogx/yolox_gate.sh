@@ -58,7 +58,7 @@ printf '\001' | dd of="$W/pkg2/targets/ogx/model.ogx" bs=1 seek=100000 conv=notr
 (cd "$W/pkg2" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
 if python3 "$HERE/mkpackage.py" verify "$W/pkg2" --cal "$CAL" --nntest "$OGX/nntest" >/dev/null 2>&1; then echo "tampered package passed verify"; exit 1; fi
 echo "tampered package refused"
-make -s -C "$OGX" ogxdec5
-python3 "$HERE/dec5_test.py" "$ONNX" "$CONF" "$EVAL" "$OGX/ogxdec5" 20 | tail -n 2
+make -s -C "$OGX" ogxdec
+python3 "$HERE/dec5_test.py" "$ONNX" "$CONF" "$EVAL" "$OGX/ogxdec" 20 | tail -n 2
 rm -rf "$W"
 echo "YOLOX GATE OK"

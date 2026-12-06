@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ogx: the open OGX-format executor and its tools (docs/ogx-format.md). The NNA engine, the CPU requant kernels and the
 # camera backends (nnaeng, nnacpu, be_*) are shared with onnaq and stay in ../onna.
-#   make ogx | nntest | ogxdec | ogxdec5 | pipeline | ogxmulti | mx2test       host builds (ORACLE=1 adds `-e oracle`)
+#   make ogx | nntest | ogxdec | pipeline | ogxmulti | mx2test       host builds (ORACLE=1 adds `-e oracle`)
 #   make ogx.mips | ogx-nna.mips | ogx-t31.mips | nntest-t31.mips | mx2test-t31.mips ...   camera builds
 CFLAGS ?= -O2
 WARN = -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Wformat=2
@@ -20,7 +20,7 @@ endif
 all: ogx
 
 clean:
-	rm -f pipeline pipeline.mips nntest nntest-asan nntest.mips nntest-t31.mips ogx ogx.mips ogx-nna.mips ogx-t31.mips ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips mx2test mx2test-t31.mips pipeline-t31.mips
+	rm -f pipeline pipeline.mips nntest nntest-asan nntest.mips nntest-t31.mips ogx ogx.mips ogx-nna.mips ogx-t31.mips ogxdec ogxdec.mips ogxmulti ogxmulti.mips mx2test mx2test-t31.mips pipeline-t31.mips
 
 .PHONY: all clean FORCE
 FORCE:
@@ -29,9 +29,9 @@ FORCE:
 $(ONNA)/oracle/nnaoracle.o: FORCE
 	$(MAKE) -C $(ONNA) ORACLE=1 QEMU_NNA_C=$(QEMU_NNA_C) oracle/nnaoracle.o
 
-# ogxdec: the YOLOv9 DFL head decode + NMS for ogx models (tools/onnx2ogx/dec_test.py tests it)
-ogxdec: ogxdec_main.c ogxdec.c ogxdec.h
-	$(CC) $(INC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec_main.c ogxdec.c -lm
+# ogxdec: both head decoders (`-m dfl`: YOLOv9 DFL; `-m anchor`: yoloxn anchor heads), one binary (dec_test.py and dec5_test.py test it)
+ogxdec: ogxdec_main.c ogxdec.c ogxdec5.c ogxdec.h ogxdec5.h
+	$(CC) $(INC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec_main.c ogxdec.c ogxdec5.c -lm
 
 # ogx: the general OGX-format executor (docs/ogx-format.md); ORACLE=1 adds `-e oracle`
 OGXSRC = ogxmain.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c
@@ -70,16 +70,9 @@ pipeline: $(PLSRC) nn.h ogx.h ogxdec5.h
 pipeline.mips: $(PLSRC) $(ONNA)/be_mxu3.c nn.h ogx.h ogxdec5.h
 	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -DOJZDL_MXU3 -static -o $@ $(PLSRC) $(ONNA)/be_mxu3.c -pthread -lm
 
-# ogxdec5: the anchor-based (YOLOv5-style, yoloxn) head decode + per-class NMS
-ogxdec5: ogxdec5_main.c ogxdec5.c ogxdec5.h ogxdec.h
-	$(CC) $(INC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec5_main.c ogxdec5.c -lm
-
-ogxdec5.mips: ogxdec5_main.c ogxdec5.c ogxdec5.h ogxdec.h
-	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxdec5_main.c ogxdec5.c -lm
-
-# ogxdec.mips: the decode on the T41 (a CPU job: no NNA, no rvd stop needed)
-ogxdec.mips: ogxdec_main.c ogxdec.c ogxdec.h
-	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxdec_main.c ogxdec.c -lm
+# ogxdec.mips: the decode on the camera (a CPU job: no NNA, no rvd stop needed)
+ogxdec.mips: ogxdec_main.c ogxdec.c ogxdec5.c ogxdec.h ogxdec5.h
+	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxdec_main.c ogxdec.c ogxdec5.c -lm
 
 # ogxmulti: the multi-model / reload test (ORACLE=1 for -e oracle)
 ogxmulti: ogxmulti.c $(OGXSRC) ogx.h $(ONNA)/nnacpu.h $(ONNA)/nnaeng.h

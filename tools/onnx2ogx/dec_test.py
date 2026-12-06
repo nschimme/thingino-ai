@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as w:
             p = f'{w}/h{i}.bin'
             r[0].transpose(1, 2, 0).astype('<f4').tofile(p)   # CHW -> HWC
             files.append(p)
-        r = subprocess.run([exe, str(SIZE), str(NC), '0.6', '0.4', f'{w}/full.bin', f'{w}/dets.txt'] + files, capture_output=True, text=True)
+        r = subprocess.run([exe, '-m', 'dfl', str(SIZE), str(NC), '0.6', '0.4', f'{w}/full.bin', f'{w}/dets.txt'] + files, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         full = np.fromfile(f'{w}/full.bin', '<f4').reshape(4 + NC, 2100)
         worst_box = max(worst_box, float(np.abs(full[:4] - ref[:4]).max()))

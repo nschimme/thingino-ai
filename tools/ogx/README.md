@@ -5,7 +5,7 @@ Executes `.ogx` models (`docs/ogx-format.md`) and exposes the `nn_*` tensor API 
 Converter and gates: `../onnx2ogx`. T31 kernel notes: `docs/ogx-t31.md`.
 
 ```
-make ogx nntest ogxdec5 mx2test            # host (ORACLE=1 adds -e oracle)
+make ogx nntest ogxdec mx2test            # host (ORACLE=1 adds -e oracle)
 make MIPSCC=mipsel-linux-gnu-gcc ogx-t31.mips   # Wyze v3; also ogx-nna.mips, nntest-t31.mips, mx2test-t31.mips, pipeline-t31.mips
 ```
 

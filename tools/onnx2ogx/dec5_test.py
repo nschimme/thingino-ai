@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
 """The C anchor decode (tools/ogx/ogxdec5.c) against yolox_dec.py on the float ONNX heads:
-  dec5_test.py model.onnx model.conf imgdir ogxdec5_binary [N] [conf]
+  dec5_test.py model.onnx model.conf imgdir ogxdec_binary [N] [conf]
 Same detections (count, class), boxes within 1e-2 px, scores within 1e-5."""
 import os, subprocess, sys, tempfile
 import numpy as np
@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as w:
         for i, h in enumerate(hs):
             h.tofile(f'{w}/h{i}.bin')
             files.append(f'{w}/h{i}.bin')
-        r = subprocess.run([exe, str(W), str(H), str(nc), str(thr), '0.45', f'{w}/d.txt'] + anc + files, capture_output=True, text=True)
+        r = subprocess.run([exe, '-m', 'anchor', str(W), str(H), str(nc), str(thr), '0.45', f'{w}/d.txt'] + anc + files, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
         c = np.array(open(f'{w}/d.txt').read().split(), float).reshape(-1, 6)
         pb, ps, pc = yd.decode(hs, (8, 16, 32), [[float(v) for v in a.split(',')] for a in anc], W, H, nc, thr)

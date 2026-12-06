@@ -34,7 +34,7 @@ for h in 130 131 171 172 207 208; do same t400.$h d400.$h && echo head $h same a
 echo "== decode on the device (ogxdec.mips, host results in r40?.dets): heads 207/208 stride 8, 171/172 16, 130/131 32"
 if [ -x ./ogxdec.mips ]; then
 	for i in 400 401 402; do
-		time ./ogxdec.mips 320 18 0.05 0.4 x$i.full x$i.dets t$i.207 t$i.208 t$i.171 t$i.172 t$i.130 t$i.131
+		time ./ogxdec.mips -m dfl 320 18 0.05 0.4 x$i.full x$i.dets t$i.207 t$i.208 t$i.171 t$i.172 t$i.130 t$i.131
 		same x$i.dets r$i.dets && echo "dets $i same as host" || echo "DIFF dets $i (host $(wc -l < r$i.dets), device $(wc -l < x$i.dets) lines)"
 	done
 fi

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 # yoloxrun.sh: runs ON a T41 camera from /mnt/mmcblk0p1/yx (the only place it writes): yoloxn v1 through OGX
 # (ogx-nna.mips, yoloxn.ogx) against the legacy onnaq.mips (yoloxn-v1_t41.bin) on the NNA, on frames f<N>.rgb
-# (416x320 RGB) with the host -e cpu results d<N>.<tensor> for the first frame. Needs ogxdec5.mips.
+# (416x320 RGB) with the host -e cpu results d<N>.<tensor> for the first frame. Needs ogxdec.mips.
 # Stops rvd (ASK THE USER FIRST), checks that nothing holds soc-nna, restores with S31raptor restart.
 # Output: per frame ogx_<N>.dets / onnaq_<N>.dets (x1 y1 x2 y2 score class), timing on stdout.
 D=/mnt/mmcblk0p1/yx
@@ -34,8 +34,8 @@ echo "== onnaq -T -n 20 (steady state)"
 echo "== detections: $(echo $FRAMES | wc -w) frames through both"
 for i in $FRAMES; do
 	./ogx-nna.mips -e nna yoloxn.ogx f$i.rgb o 2> /dev/null || { echo "ogx failed on $i"; exit 1; }
-	./ogxdec5.mips 416 320 4 0.05 0.45 ogx_$i.dets $A8 $A16 $A32 o.116 o.127 o.138
+	./ogxdec.mips -m anchor 416 320 4 0.05 0.45 ogx_$i.dets $A8 $A16 $A32 o.116 o.127 o.138
 	./onnaq.mips -e nna yoloxn-v1_t41.bin - f$i.rgb q > /dev/null 2>&1 || { echo "onnaq failed on $i"; exit 1; }
-	./ogxdec5.mips 416 320 4 0.05 0.45 onnaq_$i.dets $A8 $A16 $A32 q.0.f32 q.1.f32 q.2.f32
+	./ogxdec.mips -m anchor 416 320 4 0.05 0.45 onnaq_$i.dets $A8 $A16 $A32 q.0.f32 q.1.f32 q.2.f32
 done
 echo "rvd-running samples: $(grep -c running $D/poll.log)"
