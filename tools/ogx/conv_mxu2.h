@@ -55,14 +55,15 @@ struct mx2rq {
 	const uint8_t *post;
 	/* amul != 0 (fitted, mx2_fit_requant): stage 2 of the table requant on the vector path, q = clamp(rint(f32(t) * amul), 0, 255) in place of lut[t + 1] */
 	float amul;
+	int anc;	/* the fit also proves every clamp of the vector stages redundant (mx2_fit_requant): the shorter instruction sequence */
 };
 
 /* amul such that clamp(rint(f32(t) * amul), 0, 255) == lut[t + 1] for every t in -1 .. 32767 (checked exhaustively), or 0 if there is none.
  * dy: the table's constant slope (dy[sc] of nna_silu); the search starts at dy / 131072 and steps a few dozen ulps either way */
-float mx2_fit_requant(const uint8_t *lut, int dy);
+float mx2_fit_requant(const uint8_t *lut, int dy, int *noclamp);
 
 /* mx2_requant_lut with the fitted stage 2 where it applies (amul != 0, noc % 16 == 0, q 16-byte aligned), else through lut */
-void mx2_requant_fit(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, float amul, uint8_t *q);
+void mx2_requant_fit(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, float amul, int anc, uint8_t *q);
 
 /* 1 when act 6 can run on the vector path for these weights: 4 S + B cannot leave 32 bits (|S| <= 255 sum|w|), 0 < T < 2^26. w = [ky][kx][oc][ic]
  * (dense) or [ky][kx][oc] (ic = 1, depthwise) */
@@ -74,6 +75,7 @@ struct mx2dw {
 	int32_t *bfp, *bf, *b0, *tp, *t0;
 	float *flp, *fl0;
 	int kh, kw, oc, ng, np, qsum;
+	int anc;
 	float amul;	/* set by the caller before mx2_dw_lut: the fitted stage 2 of the table requant (mx2_fit_requant), 0 = through the LUT */
 };
 int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl);

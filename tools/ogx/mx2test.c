@@ -159,7 +159,7 @@ static int dw_test(int cases)
 			for (int i = 0; i < 32; i++)
 				tb.dy[i] = 1020, tb.y[i] = (int16_t)(1020 * i);
 			nna_silu_lut(&tb, flut);
-			d.amul = mx2_fit_requant(flut, 1020);
+			d.amul = mx2_fit_requant(flut, 1020, &d.anc);
 			mx2_requant_lut(S, OH * OW, oc, B, Fl, flut, qa);
 			mx2_dw_lut(&d, stride, pad, px, padval, x, H, W, ps, flut, qc);
 			if (d.amul == 0.0f || memcmp(qa, qc, (size_t)OH * OW * oc)) {
@@ -220,13 +220,14 @@ static int fit_test(void)
 		for (int pert = 0; pert < 2; pert++) {
 			struct nna_silu tb;
 			float a;
+			int anc;
 
 			for (int i = 0; i < 32; i++)
 				tb.dy[i] = (int16_t)ds[k], tb.y[i] = (int16_t)(ds[k] * i);
 			if (pert)
 				tb.y[5]++;
 			nna_silu_lut(&tb, lut);
-			a = mx2_fit_requant(lut, ds[k]);
+			a = mx2_fit_requant(lut, ds[k], &anc);
 			for (int noc = 16; noc <= OC; noc += 16)
 				for (int off = 0; off < 2; off++) {	/* off 1: q unaligned, must fall back to the LUT */
 					uint8_t *qq = q + off;
@@ -234,10 +235,31 @@ static int fit_test(void)
 
 					memset(q, 0xaa, NPX * OC + 16);
 					for (int p = 0; p < NPX; p++)	/* rows of noc: S holds t = p - 1 in every channel */
-						mx2_requant_fit(S + (long)p * OC, 1, noc, B, Fl, lut, a, qq + (long)p * noc);
+						mx2_requant_fit(S + (long)p * OC, 1, noc, B, Fl, lut, a, anc, qq + (long)p * noc);
 					for (int p = 0; p < NPX; p++)
 						for (int c = 0; c < noc; c++)
 							nd += qq[(long)p * noc + c] != lut[p];
+					{	/* sums far outside the table domain, and around the clamp edges (t rounds to 32767 / 32768) */
+						static const int32_t ex[] = { -2147483647 - 1, -1073741824, -100000, -1000, -2, -1, 0, 1, 32766, 32767, 32768, 32769, 40000, 100000, 1073741823, 2147483647 };
+
+						for (size_t e = 0; e < sizeof ex / sizeof *ex; e++) {
+							int32_t Sx[32];
+							uint8_t qx[32 + 16] __attribute__((aligned(16)));
+							int tt = (int)(ex[e] < -1 ? -1 : ex[e] > 32767 ? 32767 : ex[e]);
+
+							for (int c = 0; c < 32; c++)
+								Sx[c] = ex[e];
+							memset(qx, 0xaa, sizeof qx);
+							mx2_requant_fit(Sx, 1, noc, B, Fl, lut, a, anc, qx + off);
+							for (int c = 0; c < noc; c++)
+								if (qx[off + c] != lut[tt + 1]) {
+									nd++;
+									if (nd < 4)
+										printf("  extra S %d: got %u want %u\n", (int)ex[e], qx[off + c], lut[tt + 1]);
+									break;
+								}
+						}
+					}
 					if (nd) {
 						printf("DIFF fit d %d pert %d noc %d off %d (amul %.9g): %ld bytes\n", ds[k], pert, noc, off, a, nd);
 						bad++;
@@ -328,7 +350,7 @@ int main(int argc, char **argv)
 				lut[i] = (uint8_t)rnd();
 			for (int o = 0; o < oc; o++)
 				Bq[o] = (int32_t)(rnd() % 20000) - 10000, Fq[o] = (float)(1 + rnd() % 1000) / 1000.0f * mag;
-			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL, 0.0f };
+			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL, 0.0f, 0 };
 
 			mx2_requant_lut(S, OH * OW, oc, Bq, Fq, lut, qa);
 			mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
@@ -350,7 +372,7 @@ int main(int argc, char **argv)
 				Tq[o] = 1 + (int32_t)(rnd() % (1u << sh)), Bq[o] = (int32_t)(rnd() % 2000000) - 1000000;
 			}
 			if (mx2_qsum_safe(w, kh * kw, oc, ic, Bq, Tq)) {
-				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL, 0.0f };
+				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL, 0.0f, 0 };
 
 				nna_requant_qsum_ref(S, OH * OW, oc, Bq, Tq, rq.post, qa);
 				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
