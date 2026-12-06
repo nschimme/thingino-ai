@@ -31,6 +31,23 @@ static inline void xor80(uint8_t *d, const uint8_t *s, int n)
 		d[q] = s[q] ^ 0x80;
 }
 
+#if CONV_HAVE_MXU2
+/* the same on 16 bytes per step (LU1Q, XORIB, SU1Q: any alignment); n % 16 == 0 */
+static inline void xor80_v(uint8_t *d, const uint8_t *s, int n)
+{
+	register const uint8_t *ps __asm__("$8") = s;
+	register uint8_t *pd __asm__("$9") = d;
+
+	for (int q = 0; q + 64 <= n; q += 64, ps += 64, pd += 64)
+		__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 32, GP0) LU1Q(3, 48, GP0)
+				 XORIB(0, 0, 0x80) XORIB(1, 1, 0x80) XORIB(2, 2, 0x80) XORIB(3, 3, 0x80)
+				 SU1Q(0, 0, GP1) SU1Q(1, 16, GP1) SU1Q(2, 32, GP1) SU1Q(3, 48, GP1)
+				 : : "r"(ps), "r"(pd) : "memory");
+	for (int q = n & ~63; q < n; q += 16, ps += 16, pd += 16)
+		__asm__ volatile(LU1Q(0, 0, GP0) XORIB(0, 0, 0x80) SU1Q(0, 0, GP1) : : "r"(ps), "r"(pd) : "memory");
+}
+#endif
+
 static int rup(int v, int n) { return (v + n - 1) / n * n; }
 
 int mx2_prepare(struct mx2conv *c, const int8_t *w, int kh, int kw, int oc, int ic)
@@ -98,6 +115,7 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 	int8_t *xs = (int8_t *)(((uintptr_t)scratch + 15) & ~(uintptr_t)15);
 	int32_t *acc = (int32_t *)(void *)(xs + (size_t)STRIP * (size_t)kp);
 	uint8_t padb = (uint8_t)((uint8_t)padval ^ 0x80);
+	int direct = kh == 1 && kw == 1 && stride == 1 && pad == 0 && pad_x == 0 && ps == ic && ic == kp;
 	int32_t *bf = acc + (size_t)STRIP * (size_t)co;		/* B + fold per channel (the fused requant adds them in one go) */
 
 	if (rq)
@@ -108,7 +126,11 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 		int n = npx - p0 < STRIP ? (int)(npx - p0) : STRIP;
 		int n4 = rup(n, 4);
 
-		for (int j = 0; j < n4; j++) {
+#if CONV_HAVE_MXU2
+		if (direct && n == n4)		/* contiguous pixels of a 1x1 / stride 1 conv: one vector xor for the whole strip */
+			xor80_v((uint8_t *)xs, x + (size_t)p0 * (size_t)ic, n4 * kp);
+#endif
+		for (int j = 0; j < ((direct && n == n4 && CONV_HAVE_MXU2) ? 0 : n4); j++) {
 			uint8_t *d = (uint8_t *)xs + (size_t)j * kp;
 
 			if (j >= n) {		/* strip padding: any data, the outputs are dropped */
@@ -128,6 +150,11 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 					const uint8_t *sp = x + ((long)iy * W + x0) * ps;
 
 					if (ps == ic) {
+#if CONV_HAVE_MXU2
+						if (!((kw * ic) & 15))
+							xor80_v(d, sp, kw * ic);
+						else
+#endif
 						xor80(d, sp, kw * ic);
 					} else {
 						for (int kx = 0; kx < kw; kx++)
