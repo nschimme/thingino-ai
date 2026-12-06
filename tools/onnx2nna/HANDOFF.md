@@ -39,6 +39,17 @@ live, streaming `rvd` (its own detector off) a 60-minute run showed no NNA reset
 Details, the dropped experiments and the T31 numbers are in `docs/ogx-t31.md`. The gate was last run
 green (including the ASan fuzz and the two-run determinism check) on the PR #105 branch.
 
+## Direction (gtxaspec/raptor-hal#30, themactep/thingino-firmware#2367; agreed 2026-12-05)
+
+The NN service is a first-class Raptor daemon next to `rmd`, not a streamer-neutral `nnvd`. Raptor gets
+`libraptor_hal_nn` (the tensor API from `docs/ogx-nn-api.md`, backends behind a vtable, post-processing,
+host-tested, no IMP dependency). `rvd` adds a low-res raw frame ring on the existing SHM ring code and the
+daemon reads it; events go out the way `rmd`'s do; an RSS budget applies and the daemon is off by default
+on 64 MB boards. Order of PRs on the Raptor side: (1) `libraptor_hal_nn` with ojzdl wrapped and the #26
+decode, (2) onna (#25) behind it, (3) the `rvd` frame ring, (4) the daemon, (5) **an OGX backend once PR
+#105 settles**. The converter and package format stay here until it is decided where they live. OGX work in
+this repo should therefore keep `nn.h` backend-neutral and not grow IMP or raptor dependencies.
+
 ## Next steps
 
 - **T31 speed.** OGX on the Wyze v3 (MXU2) is about 0.78 s per frame for yoloxn against about 104 ms for
