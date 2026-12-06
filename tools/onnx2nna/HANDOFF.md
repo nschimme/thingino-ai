@@ -24,7 +24,7 @@ Network time on a T41, rvd stopped, heads bit-exact against the host CPU run (`-
 
 | Model | Board | OGX default requant | OGX `--qsum` | venus `.bin` (onnaq) |
 |---|---|---|---|---|
-| yoloxn v1 | T110 | 50.7 ms | 32.2 ms | 55.4 ms (avg) |
+| yoloxn v1 | T110 | 50.7 ms | 32.2 ms | 55.7 ms (avg, standalone network) |
 | yoloxn v1 | Wyze Cam v4 | 50.1 ms | not measured | 55.4 ms (avg) |
 | yoloxt v1 | Wyze Cam v4 | 90.6 ms | 60.8 ms | 91.7 ms (avg) |
 | yolov9-t | T110 | ~52 ms | not measured | n/a |
@@ -45,23 +45,29 @@ The NN service is a first-class Raptor daemon next to `rmd`, not a streamer-neut
 `libraptor_hal_nn` (the tensor API from `docs/ogx-nn-api.md`, backends behind a vtable, post-processing,
 host-tested, no IMP dependency). `rvd` adds a low-res raw frame ring on the existing SHM ring code and the
 daemon reads it; events go out the way `rmd`'s do; an RSS budget applies and the daemon is off by default
-on 64 MB boards. Order of PRs on the Raptor side: (1) `libraptor_hal_nn` with ojzdl wrapped and the #26
-decode, (2) onna (#25) behind it, (3) the `rvd` frame ring, (4) the daemon, (5) **an OGX backend once PR
+on 64 MB boards. Order of PRs on the Raptor side: (1) `libraptor_hal_nn` with ojzdl wrapped and the
+`gtxaspec/raptor-hal#26` decode, (2) onna (`gtxaspec/raptor-hal#25`) behind it, (3) the `rvd` frame ring, (4) the daemon, (5) **an OGX backend once PR
 #105 settles**. The converter and package format stay here until it is decided where they live. OGX work in
 this repo should therefore keep `nn.h` backend-neutral and not grow IMP or raptor dependencies.
 
 ## Next steps
 
-- **T31 speed.** OGX on the Wyze v3 (MXU2) is about 0.78 s per frame for yoloxn against about 104 ms for
-  the `ojzdl` path (~7.5x). Measured split: requant ~365 ms, sums ~411 ms (depthwise ~0.2 s). Plan, in order:
-  1. requant on MXU2 SIMD (`MULQ.w` with a per-channel pre-shift; the margin/fallback design and tie test
-     are in `docs/ogx-t31.md` and `mx2test.c`; the LUT gather stays scalar), or fuse requant into the conv
-     epilogue so S never goes through memory (a scalar integer version was tried and is slower);
+- **T31 speed.** OGX on the Wyze v3 (MXU2) is about 0.78 s per frame for yoloxn (yolov9-t also 0.78 s)
+  against about 104 ms for the `ojzdl` path (~7.5x), heads bit-exact to `-e cpu`. Measure with
+  `ogx-t31.mips -e mxu2 -T`, rvd stopped (`raptorctl rvd stop`, restore with `/etc/init.d/S31raptor
+  restart`; a running rvd costs about 20%). Split: yoloxn requant 365 ms + sums 411 ms (depthwise ~0.2 s);
+  yolov9-t requant 260 ms + sums ~480 ms. Plan, in order:
+  1. requant: a scalar integer version was tried and is slower (59 vs 49 ns/element) and a bare
+     load+store loop already costs 10 ns/element, so use MXU2 SIMD (`MULQ.w` with a per-channel pre-shift
+     for `V*Fl`; the margin/fallback design and tie test are in `docs/ogx-t31.md` and `mx2test.c`; the LUT
+     gather stays scalar), or fuse requant into the conv epilogue so S never goes through memory;
   2. depthwise on MXU2 (SHUFV-interleave two taps, DOTPS.h, widen with DADDS.w);
-  3. dense kernel tiling (about 1.5 of 3.5 GMAC/s today).
-  Keep heads bit-exact to `-e cpu` (`-c`, `mx2test`, the package golden, the gate). Estimated floor is
-  1.5-2x `ojzdl` (an estimate). Settle first whether it beats keeping `ojzdl` on the T31 and using OGX only
-  for models `ojzdl` cannot carry.
+  3. dense kernel tiling (about 1.5 of 3.5 GMAC/s today);
+  4. LUT sharing (LUTs are built at load).
+  Gate for each step: `-c`, `mx2test`, `nntest-t31.mips -e mxu2 -G` on the package golden, the gate.
+  Estimated floor is 1.5-2x `ojzdl` (an estimate). Settle first whether this beats keeping `ojzdl` on the
+  T31 and using OGX only for models `ojzdl` cannot carry. Check that yolov9 really cannot go through
+  `ojzdl` on the T31: the "magik crashes" note is about the T41 toolchain.
 - **T41:** the remaining per-op gap to the venus path on yoloxt is the stem (7.0 vs 5.9 ms with `--qsum`).
   `--qsum` is opt-in; making it the default is a decision on the accuracy bar (yoloxn AP50 mean dropped
   0.29 points with it).
