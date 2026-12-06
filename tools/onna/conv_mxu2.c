@@ -83,8 +83,11 @@ static void dot(const int8_t *x, int npx, int kp, const int8_t *w, int co, int32
 #endif
 }
 
-void mx2_conv(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
-	      const uint8_t *x, int H, int W, int ps, int32_t *S, void *scratch)
+/* one pixel's requant through the LUT: q[c] = lut[clamp(rint(f32(s[c] + B[c]) * Fl[c])) + 1]; s may carry the conv fold */
+static inline void rq_row(const int32_t *s, const int32_t *fold, const int32_t *B, const float *Fl, const uint8_t *lut, uint8_t *o, int noc);
+
+static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
+		      const uint8_t *x, int H, int W, int ps, int32_t *S, void *scratch, const struct mx2rq *rq, uint8_t *q)
 {
 	int OH = (H + 2 * pad + pad_x - kh) / stride + 1;
 	int OW = (W + 2 * pad + pad_x - kw) / stride + 1;
@@ -139,10 +142,27 @@ void mx2_conv(const struct mx2conv *c, int kh, int kw, int stride, int pad, int 
 			memset(d, 0, (size_t)(kp - k));
 		}
 		dot(xs, n4, kp, c->w, co, acc);
+		if (rq) {		/* fused: the strip's sums are still in cache, S never goes through memory */
+			for (int j = 0; j < n; j++)
+				rq_row(acc + (long)j * co, c->fold, rq->B, rq->Fl, rq->lut, q + (p0 + j) * oc, oc);
+			continue;
+		}
 		for (int j = 0; j < n; j++)
 			for (int o = 0; o < oc; o++)
 				S[(p0 + j) * oc + o] = acc[(long)j * co + o] + c->fold[o];
 	}
+}
+
+void mx2_conv(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
+	      const uint8_t *x, int H, int W, int ps, int32_t *S, void *scratch)
+{
+	conv_impl(c, kh, kw, stride, pad, pad_x, padval, oc, ic, x, H, W, ps, S, scratch, NULL, NULL);
+}
+
+void mx2_conv_lut(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
+		  const uint8_t *x, int H, int W, int ps, const struct mx2rq *rq, uint8_t *q, void *scratch)
+{
+	conv_impl(c, kh, kw, stride, pad, pad_x, padval, oc, ic, x, H, W, ps, NULL, scratch, rq, q);
 }
 
 void mx2_dw(const int8_t *w, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, const uint8_t *x, int H, int W, int ps,
@@ -194,6 +214,22 @@ static inline float clampf(float v)
 static inline int clampt(int t)
 {
 	return t < 0 ? -1 : t > 32767 ? 32767 : t;
+}
+
+static inline void rq_row(const int32_t *s, const int32_t *fold, const int32_t *B, const float *Fl, const uint8_t *lut, uint8_t *o, int noc)
+{
+	int c = 0;
+
+	for (; c + 4 <= noc; c += 4) {
+		float f0 = clampf((float)(s[c] + fold[c] + B[c]) * Fl[c]), f1 = clampf((float)(s[c + 1] + fold[c + 1] + B[c + 1]) * Fl[c + 1]);
+		float f2 = clampf((float)(s[c + 2] + fold[c + 2] + B[c + 2]) * Fl[c + 2]), f3 = clampf((float)(s[c + 3] + fold[c + 3] + B[c + 3]) * Fl[c + 3]);
+		int t0 = rint_nearest(f0), t1 = rint_nearest(f1), t2 = rint_nearest(f2), t3 = rint_nearest(f3);
+
+		o[c] = lut[clampt(t0) + 1], o[c + 1] = lut[clampt(t1) + 1];
+		o[c + 2] = lut[clampt(t2) + 1], o[c + 3] = lut[clampt(t3) + 1];
+	}
+	for (; c < noc; c++)
+		o[c] = lut[clampt(rint_nearest(clampf((float)(s[c] + fold[c] + B[c]) * Fl[c]))) + 1];
 }
 
 void mx2_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, uint8_t *q)

@@ -161,6 +161,27 @@ int main(int argc, char **argv)
 			printf("DIFF case %d: %dx%d/%d pad %d+%d %d->%d on %dx%d ps %d padval %d mode %d: %ld of %ld\n", n, kh, kw, stride, pad, px, ic, oc, H, W, ps, padval, mode, nd, (long)OH * OW * oc);
 			bad++;
 		}
+		{	/* the fused conv + table requant must equal mx2_conv followed by mx2_requant_lut, byte for byte */
+			static uint8_t lut[NNA_SILU_LUT];
+			int32_t *Bq = malloc(sizeof(int32_t) * (size_t)oc);
+			float *Fq = malloc(sizeof(float) * (size_t)oc);
+			uint8_t *qa = malloc((size_t)OH * OW * oc), *qb = malloc((size_t)OH * OW * oc);
+			float mag = rnd() % 3 == 0 ? 0.0005f : rnd() % 2 ? 0.01f : 0.2f;
+
+			for (int i = 0; i < NNA_SILU_LUT; i++)
+				lut[i] = (uint8_t)rnd();
+			for (int o = 0; o < oc; o++)
+				Bq[o] = (int32_t)(rnd() % 20000) - 10000, Fq[o] = (float)(1 + rnd() % 1000) / 1000.0f * mag;
+			struct mx2rq rq = { Bq, Fq, lut };
+
+			mx2_requant_lut(S, OH * OW, oc, Bq, Fq, lut, qa);
+			mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
+			if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
+				printf("DIFF fused case %d: %dx%d/%d pad %d+%d %d->%d on %dx%d\n", n, kh, kw, stride, pad, px, ic, oc, H, W);
+				bad++;
+			}
+			free(Bq), free(Fq), free(qa), free(qb);
+		}
 		done++;
 		mx2_free(&c), free(sc), free(w), free(x), free(S), free(R);
 	}

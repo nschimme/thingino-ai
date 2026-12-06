@@ -44,10 +44,20 @@ void mx2_dw(const int8_t *w, int kh, int kw, int stride, int pad, int pad_x, int
 void mx2_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, uint8_t *q);
 
 
+/* the fused requant description (the conv's own B, Fl and 32 KB LUT, as mx2_requant_lut takes them) */
+struct mx2rq {
+	const int32_t *B;
+	const float *Fl;
+	const uint8_t *lut;
+};
+
 /* x: HWC u8 codes (ps bytes per pixel, ps >= ic), H x W; S: OH x OW x oc int32. scratch is
  * mx2_scratch_bytes(...) bytes, any alignment. */
 size_t mx2_scratch_bytes(const struct mx2conv *c, int oc);
 void mx2_conv(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
 	      const uint8_t *x, int H, int W, int ps, int32_t *S, void *scratch);
+/* the same conv with the requant fused per 32-pixel strip: q [OH x OW x oc] equals mx2_requant_lut applied to mx2_conv's S */
+void mx2_conv_lut(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
+		  const uint8_t *x, int H, int W, int ps, const struct mx2rq *rq, uint8_t *q, void *scratch);
 
 #endif
