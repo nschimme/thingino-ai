@@ -96,6 +96,16 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   plus requant 40 -> ~35). Only a 2x faster dot achieves that; the int16-weights / output-channels-in-lanes candidate removes the fixed block cost but has
   the same ~6.4 MAC/instr core, so a realistic outcome is dot ~75 and a total of ~170-175 ms. Benchmark it on the board (standalone harness, end-to-end per op
   incl. requant) before building it into `conv_impl`; `tools/ogx/` deploy with a script that fails the build and checks the md5 on the camera.
+  **int16 accumulation across pairs is ruled out (host, exact bound on yoloxn.ogx's weights):** a halfword accumulator over a span of 2K input channels needs
+  128 * sum|w| <= 32767 per output channel and aligned span; the largest K that holds is 1 for 72 of the 73 1x1 convs (137.4 of 142.5 ms) and 2 for the other;
+  widening only pays at K >= 8. Do not spend more time on it.
+  **Paper count, 4 px x 16 oc tile, whole block (head4x4 = 4 o-groups x (40 per 16-ic chunk + ~60 fixed: 16 LI, hsum chain, SU1Q); candidate = outputs in lanes,
+  raw x zero-extended with 2 SHUFV, REPI.w + 4 DADDS.w per pixel and input pair, accumulators initialised from B, ~204 per 16-ic chunk + ~16):**
+  ic 16: ~400 vs ~220 (1.8x); ic 32: ~560 vs ~428 (1.3x); ic 64: ~880 vs ~836 (1.05x); ic 128: ~1520 vs ~1650 (0.92x: keep head4x4 there). Weighted by class time that
+  saves ~9 ms of dot + the 6.6 ms fill + maybe ~10 ms of acc store/reload in the requant: ~25 ms, 1x1 class 142 -> ~117 ms, not ~95.
+  **Projection with everything bounded done: 226 - 25 (small-ic 1x1) - 15 (depthwise like ojzdl: weights in registers, one asm per pixel) - 10 (stem) - 3 (add) = ~173 ms
+  (1.7x ojzdl). 150 needs a faster dot for ic >= 64 and no known exact way exists on this ISA (see the K bound).** Tell the owner; depthwise / stem / add
+  (~28 ms, low risk) come first, the small-ic 1x1 kernel (~25 ms) is a big build for the same.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
   fixed `perm` into the last SHUFV control, then B2.
   Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
