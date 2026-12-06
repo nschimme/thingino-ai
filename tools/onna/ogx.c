@@ -70,6 +70,7 @@ struct oop {
 	struct mx2conv mx;	/* conv_mxu2: prepared weights (made on first use) */
 	struct mx2dw dw;	/* the fused depthwise conv + table requant (made on first use) */
 	int dw_state;		/* 0 not tried, 1 ready, -1 not possible */
+	int qs_state;		/* A_QSUM on the MXU2 vector path: 0 not checked, 1 safe, -1 not */
 	int mx_state;		/* 0 not tried, 1 ready, -1 this conv stays on conv_cpu */
 	int8_t *w2;		/* im2col weights (oc x kh*kw*ic) when the engine runs this conv as a 1x1 over im2col pixels */
 	int has_rec;		/* holds an nnaeng W-cache record (nd.wq may be NULL after drop_op) */
@@ -526,15 +527,16 @@ static void mx_eager(struct ogx *m)
 void ogx_use_mxu2(int on) { g_mxu2 = on; }
 
 /* conv_mxu2 for a dense conv on the CPU engine: 0 done (sums in m->S), -1 not possible (use conv_cpu) */
-static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W, int ps, uint8_t *fused_q, const uint8_t *flut)
+static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W, int ps, uint8_t *fused_q, const uint8_t *flut, int qsum)
 {
 	if (!g_mxu2)
 		return -1;
-	if (o->groups != 1 && fused_q && flut && !o->dw_state)
-		o->dw_state = o->groups == o->oc && o->ic == 1 && !mx2_dw_prepare(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B,
-										  o->Fl) ? 1 : -1;
-	if (o->groups != 1 && fused_q && flut && o->dw_state > 0) {
-		mx2_dw_lut(&o->dw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, in, H, W, ps, flut, fused_q);
+	if (o->groups != 1 && fused_q && (flut || qsum) && !o->dw_state)
+		o->dw_state = o->groups == o->oc && o->ic == 1 &&
+			      !(qsum ? mx2_dw_prepare_qsum(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B, o->T) :
+				       mx2_dw_prepare(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B, o->Fl)) ? 1 : -1;
+	if (o->groups != 1 && fused_q && (flut || qsum) && o->dw_state > 0) {
+		mx2_dw_lut(&o->dw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, in, H, W, ps, qsum ? o->post : flut, fused_q);
 		return 1;
 	}
 	if (o->groups != 1) {
@@ -555,7 +557,7 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 		m->mx_scratch = p, m->mx_bytes = need;
 	}
 	if (fused_q) {		/* the table requant fused into the strip loop: no S through memory */
-		struct mx2rq rq = { o->B, o->Fl, flut };
+		struct mx2rq rq = { o->B, o->Fl, flut, qsum, o->T, o->post };
 
 		mx2_conv_lut(&o->mx, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, (int)o->ic, in, H,
 			     W, ps, &rq, fused_q, m->mx_scratch);
@@ -775,16 +777,22 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	int mxr;
 	const uint8_t *flut = NULL;
 	uint8_t *fq = NULL;
+	int qsum = 0;
 
 	if (!be && g_mxu2 && !o->im2col && !getenv("OGX_NOFUSE")) {	/* conv + table requant in one strip loop */
 		if (o->act == A_SILU_LUT)
 			flut = o->lut;
 		else if (o->act == A_SILU && !mx_silu_tables(o))
 			flut = o->lutc;
-		if (flut && !y->ps)
+		else if (o->act == A_QSUM) {	/* the integer requant on the vector path, when 4 S + B provably fits 32 bits */
+			if (!o->qs_state)
+				o->qs_state = mx2_qsum_safe((const int8_t *)o->w, (int)(o->kh * o->kw), (int)o->oc, o->groups > 1 ? 1 : (int)o->ic, o->B, o->T) ? 1 : -1;
+			qsum = o->qs_state > 0;
+		}
+		if ((flut || qsum) && !y->ps)
 			fq = y->data;
 		else
-			flut = NULL;
+			flut = NULL, qsum = 0;
 	}
 	if (be && !fused_rq(m, o, be, y, &rq)) {
 		/* fused: the engine requantizes as it reads the sums back (y is written by nna_conv) */
@@ -815,7 +823,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (bad)
 				return -1;
 		}
-	} else if ((mxr = conv_mx(m, o, x->data, H, W, xps, fq, flut)) >= 0) {
+	} else if ((mxr = conv_mx(m, o, x->data, H, W, xps, fq, flut, qsum)) >= 0) {
 		if (mxr == 1) {		/* fused: -c recomputes sums with conv_cpu, requantizes with the portable function and compares bytes */
 			if (!check)
 				return 0;
@@ -826,7 +834,9 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (!ref || !rq8)
 				return free(ref), free(rq8), -1;
 			conv_cpu(o, x->data, H, W, xps, ref);
-			if (o->act == A_SILU_LUT)
+			if (o->act == A_QSUM)
+				nna_requant_qsum_ref(ref, (int)npx, (int)o->oc, o->B, o->T, o->post, rq8);
+			else if (o->act == A_SILU_LUT)
 				nna_requant_lut(ref, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, rq8);
 			else
 				nna_requant_silu(ref, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, rq8);

@@ -49,16 +49,26 @@ struct mx2rq {
 	const int32_t *B;
 	const float *Fl;
 	const uint8_t *lut;
+	/* qsum != 0: the NNA's integer requant (act 6) instead: u = clamp(floor((4 S + B) / T) + 128, 0, 255), q = post ? post[u] : u. Fl / lut unused */
+	int qsum;
+	const int32_t *T;
+	const uint8_t *post;
 };
+
+/* 1 when act 6 can run on the vector path for these weights: 4 S + B cannot leave 32 bits (|S| <= 255 sum|w|), 0 < T < 2^26. w = [ky][kx][oc][ic]
+ * (dense) or [ky][kx][oc] (ic = 1, depthwise) */
+int mx2_qsum_safe(const int8_t *w, int taps, int oc, int ic, const int32_t *B, const int32_t *T);
 
 /* depthwise conv + table requant, fused (oc % 16 == 0, no -128 weight): w = [ky][kx][oc]. The prepared data owns copies of w, B, Fl. */
 struct mx2dw {
 	int8_t *w, *wi;
-	int32_t *bfp, *bf, *b0;
+	int32_t *bfp, *bf, *b0, *tp, *t0;
 	float *flp, *fl0;
-	int kh, kw, oc, ng, np;
+	int kh, kw, oc, ng, np, qsum;
 };
 int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl);
+/* the same for the act 6 requant (B, T; mx2_dw_lut's `lut` argument is then the post table or NULL) */
+int mx2_dw_prepare_qsum(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const int32_t *T);
 void mx2_dw_free(struct mx2dw *d);
 /* q [OH x OW x oc] = the table requant of the depthwise sums, byte-equal to mx2_dw + mx2_requant_lut */
 void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padval, const uint8_t *x, int H, int W, int ps, const uint8_t *lut,

@@ -81,7 +81,7 @@ void mx2_free(struct mx2conv *c)
 size_t mx2_scratch_bytes(const struct mx2conv *c, int oc)
 {
 	(void)oc;
-	return (size_t)STRIP * (size_t)c->kp + (size_t)STRIP * (size_t)c->ocp * 4 + (size_t)c->ocp * 4 + 16;
+	return (size_t)STRIP * (size_t)c->kp + (size_t)STRIP * (size_t)c->ocp * 4 + (size_t)c->ocp * 8 + 16;
 }
 
 /* acc[p][o] = sum_k x[p][k] * w[o][k], npx % 4 == 0, kp % 16 == 0, co % 4 == 0 */
@@ -104,6 +104,8 @@ static void dot(const int8_t *x, int npx, int kp, const int8_t *w, int co, int32
 /* one pixel's requant through the LUT: q[c] = lut[clamp(rint(f32(s[c] + B[c]) * Fl[c])) + 1]; s may carry the conv fold */
 static inline void rq_begin(void);
 static inline void rq_row(const int32_t *s, const int32_t *bf, const float *Fl, const uint8_t *lut, uint8_t *o, int noc);
+static inline void qs_begin(void);
+static inline void qs_row(const int32_t *s, const int32_t *bf4, const float *rcp, const int32_t *T, const uint8_t *post, uint8_t *o, int noc);
 
 static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
 		      const uint8_t *x, int H, int W, int ps, int32_t *S, void *scratch, const struct mx2rq *rq, uint8_t *q)
@@ -118,9 +120,15 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 	int direct = kh == 1 && kw == 1 && stride == 1 && pad == 0 && pad_x == 0 && ps == ic && ic == kp;
 	int32_t *bf = acc + (size_t)STRIP * (size_t)co;		/* B + fold per channel (the fused requant adds them in one go) */
 
-	if (rq)
+	float *rcp = (float *)(void *)(bf + co);		/* act 6: 1 / T per channel */
+
+	if (rq && rq->qsum) {		/* r = 4 (acc + fold) + B = 4 acc + (B + 4 fold) */
+		for (int o = 0; o < oc; o++)
+			bf[o] = (int32_t)((uint32_t)rq->B[o] + 4u * (uint32_t)c->fold[o]), rcp[o] = 1.0f / (float)rq->T[o];
+	} else if (rq) {
 		for (int o = 0; o < oc; o++)
 			bf[o] = (int32_t)((uint32_t)rq->B[o] + (uint32_t)c->fold[o]);
+	}
 
 	for (long p0 = 0; p0 < npx; p0 += STRIP) {
 		int n = npx - p0 < STRIP ? (int)(npx - p0) : STRIP;
@@ -177,6 +185,12 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 		}
 		dot(xs, n4, kp, c->w, co, acc);
 		if (rq) {		/* fused: the strip's sums are still in cache, S never goes through memory */
+			if (rq->qsum) {
+				qs_begin();
+				for (int j = 0; j < n; j++)
+					qs_row(acc + (long)j * co, bf, rcp, rq->T, rq->post, q + (p0 + j) * oc, oc);
+				continue;
+			}
 			rq_begin();
 			for (int j = 0; j < n; j++)
 				rq_row(acc + (long)j * co, bf, rq->Fl, rq->lut, q + (p0 + j) * oc, oc);
@@ -267,7 +281,9 @@ static inline int clampt(int t)
 static const float rq_cf[8] __attribute__((aligned(16))) = { -1.0f, -1.0f, -1.0f, -1.0f, 32768.0f, 32768.0f, 32768.0f, 32768.0f };
 static const int32_t rq_ci[8] __attribute__((aligned(16))) = { -1, -1, -1, -1, 32767, 32767, 32767, 32767 };
 
-/* v20 = -1.0f, v21 = 32768.0f, v22 = -1, v23 = 32767 (the dot kernels use the other registers' contents freely: call per strip) */
+/* Assumes MCSR is at its reset value (round to nearest even, as the scalar FPU's `cvt.w.s` path); nothing in this tree writes it (grep CTCMXU).
+ * Revisit if OGX ever shares a process with code that changes the MXU2 rounding mode.
+ * v20 = -1.0f, v21 = 32768.0f, v22 = -1, v23 = 32767 (the dot kernels use the other registers' contents freely: call per strip) */
 static inline void rq_begin(void)
 {
 	register const void *a __asm__("$8") = rq_cf;
@@ -354,6 +370,144 @@ static inline void rq_row(const int32_t *s, const int32_t *bf, const float *Fl, 
 }
 #endif
 
+/* act 6 for one element, the same arithmetic as nna_requant_qsum on a sum that fits 32 bits (r = 4 S + B, wrapping is exact: mx2_qsum_safe) */
+static inline int qs_one(int32_t r32, float rcp, int32_t t)
+{
+	float f = (float)r32 * rcp;
+	int32_t k;
+	int64_t rem;
+
+	if (f > 300.0f)
+		return 255;
+	if (f < -300.0f)
+		return 0;
+	k = (int32_t)f;
+	rem = r32 - (int64_t)k * t;
+	if (rem < 0)
+		k--, rem += t;
+	else if (rem >= t)
+		k++, rem -= t;
+	if (rem < 0)
+		k--, rem += t;
+	else if (rem >= t)
+		k++;
+	return k + 128 < 0 ? 0 : k + 128 > 255 ? 255 : k + 128;
+}
+
+int mx2_qsum_safe(const int8_t *w, int taps, int oc, int ic, const int32_t *B, const int32_t *T)
+{
+	for (int o = 0; o < oc; o++) {
+		int64_t sw = 0;
+
+		if (T[o] <= 0 || T[o] >= (1 << 26))
+			return 0;
+		for (int t = 0; t < taps; t++)
+			for (int i = 0; i < ic; i++)
+				sw += w[((long)t * oc + o) * ic + i] < 0 ? -(int64_t)w[((long)t * oc + o) * ic + i] : w[((long)t * oc + o) * ic + i];
+		if (4 * 255 * sw + (B[o] < 0 ? -(int64_t)B[o] : (int64_t)B[o]) + 4 * 128 * sw >= (int64_t)1 << 30)
+			return 0;
+	}
+	return 1;
+}
+
+#if CONV_HAVE_MXU2
+#define V_TRUNC(vd, vs) MXF2(10, vd, vs)
+#define V_MUL(vd, vs, vt) MX_3R(0x12, 0x1, vd, vs, vt, DF_W)
+#define V_ANDV(vd, vs, vt) \
+	".word (0x12<<26)|(0x16<<21)|((" MX_S(vt) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x38\n\t"
+#define V_NORV(vd, vs, vt) \
+	".word (0x12<<26)|(0x16<<21)|((" MX_S(vt) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x39\n\t"
+
+static const float qs_cf[8] __attribute__((aligned(16))) = { -300.0f, -300.0f, -300.0f, -300.0f, 300.0f, 300.0f, 300.0f, 300.0f };
+
+/* v20 = -300.0f, v21 = 300.0f, v22 = 128, v23 = 255, v28 = 0 */
+static inline void qs_begin(void)
+{
+	register const void *a __asm__("$8") = qs_cf;
+
+	__asm__ volatile(LU1Q(20, 0, GP0) LU1Q(21, 16, GP0) LI(22, 128, DF_W) LI(23, 255, DF_W) LI(28, 0, DF_W) : : "r"(a) : "memory");
+}
+
+/* the per-vector body: v(j) = acc -> r, v(16 + j) = u. v0..3 acc, v4..7 bf4, v8..11 rcp, v12..15 T */
+#define QS_ONE(j)                                                                                  \
+	ADD(j, j, j, DF_W) ADD(j, j, j, DF_W) ADD(j, j, 4 + (j), DF_W)                            \
+	V_CVTS(16 + (j), j) V_FMUL(16 + (j), 16 + (j), 8 + (j)) V_FMAX(16 + (j), 16 + (j), 20)    \
+	V_FMIN(16 + (j), 16 + (j), 21) V_TRUNC(16 + (j), 16 + (j))                                  \
+	V_MUL(4 + (j), 16 + (j), 12 + (j)) SUB(4 + (j), j, 4 + (j), DF_W)                          \
+	SRAI(8 + (j), 4 + (j), 31, DF_W) ADD(16 + (j), 16 + (j), 8 + (j), DF_W)                    \
+	V_ANDV(8 + (j), 12 + (j), 8 + (j)) ADD(4 + (j), 4 + (j), 8 + (j), DF_W)                    \
+	SUB(8 + (j), 4 + (j), 12 + (j), DF_W) SRAI(8 + (j), 8 + (j), 31, DF_W)                     \
+	V_NORV(8 + (j), 8 + (j), 8 + (j)) SUB(16 + (j), 16 + (j), 8 + (j), DF_W)                   \
+	ADD(16 + (j), 16 + (j), 22, DF_W) MAXS(16 + (j), 16 + (j), 28, DF_W) MINS(16 + (j), 16 + (j), 23, DF_W)
+
+static inline void qs_u16(const int32_t *s, const int32_t *bf4, const float *rcp, const int32_t *T, int32_t *u)
+{
+	register const void *a __asm__("$8") = s;
+	register const void *b __asm__("$9") = bf4;
+	register const void *f __asm__("$10") = rcp;
+	register const void *t __asm__("$11") = T;
+	register void *o __asm__("$12") = u;
+
+	__asm__ volatile(
+		LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 32, GP0) LU1Q(3, 48, GP0)
+		LU1Q(4, 0, GP1) LU1Q(5, 16, GP1) LU1Q(6, 32, GP1) LU1Q(7, 48, GP1)
+		LU1Q(8, 0, GP2) LU1Q(9, 16, GP2) LU1Q(10, 32, GP2) LU1Q(11, 48, GP2)
+		LU1Q(12, 0, GP3) LU1Q(13, 16, GP3) LU1Q(14, 32, GP3) LU1Q(15, 48, GP3)
+		QS_ONE(0) QS_ONE(1) QS_ONE(2) QS_ONE(3)
+		SU1Q(16, 0, GP4) SU1Q(17, 16, GP4) SU1Q(18, 32, GP4) SU1Q(19, 48, GP4)
+		: : "r"(a), "r"(b), "r"(f), "r"(t), "r"(o) : "memory");
+}
+
+static inline void qs_u4(const int32_t *s, const int32_t *bf4, const float *rcp, const int32_t *T, int32_t *u)
+{
+	register const void *a __asm__("$8") = s;
+	register const void *b __asm__("$9") = bf4;
+	register const void *f __asm__("$10") = rcp;
+	register const void *t __asm__("$11") = T;
+	register void *o __asm__("$12") = u;
+
+	__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(4, 0, GP1) LU1Q(8, 0, GP2) LU1Q(12, 0, GP3) QS_ONE(0) SU1Q(16, 0, GP4)
+			 : : "r"(a), "r"(b), "r"(f), "r"(t), "r"(o) : "memory");
+}
+
+static inline void qs_row(const int32_t *s, const int32_t *bf4, const float *rcp, const int32_t *T, const uint8_t *post, uint8_t *o, int noc)
+{
+	int32_t u[16] __attribute__((aligned(16)));
+	int c = 0;
+
+	for (; c + 16 <= noc; c += 16) {
+		qs_u16(s + c, bf4 + c, rcp + c, T + c, u);
+		if (post)
+			for (int i = 0; i < 16; i++)
+				o[c + i] = post[u[i]];
+		else
+			for (int i = 0; i < 16; i++)
+				o[c + i] = (uint8_t)u[i];
+	}
+	for (; c + 4 <= noc; c += 4) {
+		qs_u4(s + c, bf4 + c, rcp + c, T + c, u);
+		for (int i = 0; i < 4; i++)
+			o[c + i] = post ? post[u[i]] : (uint8_t)u[i];
+	}
+	for (; c < noc; c++) {
+		int v = qs_one((int32_t)(4u * (uint32_t)s[c] + (uint32_t)bf4[c]), rcp[c], T[c]);
+
+		o[c] = post ? post[v] : (uint8_t)v;
+	}
+}
+#else
+static inline void qs_begin(void) {}
+
+static inline void qs_row(const int32_t *s, const int32_t *bf4, const float *rcp, const int32_t *T, const uint8_t *post, uint8_t *o, int noc)
+{
+	for (int c = 0; c < noc; c++) {
+		int v = qs_one((int32_t)(4u * (uint32_t)s[c] + (uint32_t)bf4[c]), rcp[c], T[c]);
+
+		o[c] = post ? post[v] : (uint8_t)v;
+	}
+}
+#endif
+
 void mx2_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, uint8_t *q)
 {
 	rq_begin();
@@ -367,7 +521,7 @@ void mx2_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const
  * accumulates into int32 (even / odd channels apart), so the sums are exact; then the same vector
  * requant as above. x is held as x ^ 0x80; the fold 128 * sum(w) goes into the bias.
  * ---------------------------------------------------------------------------------------------- */
-int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl)
+static int dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl, const int32_t *T)
 {
 	static const int perm[16] = { 0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15 };
 	int taps = kh * kw, np = (taps + 1) / 2, ng = oc / 16;
@@ -382,7 +536,9 @@ int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, con
 	d->bf = malloc(sizeof(int32_t) * (size_t)oc);
 	d->b0 = malloc(sizeof(int32_t) * (size_t)oc);
 	d->fl0 = malloc(sizeof(float) * (size_t)oc);
-	if (!d->w || !d->wi || !d->bfp || !d->flp || !d->bf || !d->b0 || !d->fl0)
+	d->tp = malloc(sizeof(int32_t) * (size_t)oc);
+	d->t0 = malloc(sizeof(int32_t) * (size_t)oc);
+	if (!d->w || !d->wi || !d->bfp || !d->flp || !d->bf || !d->b0 || !d->fl0 || !d->tp || !d->t0)
 		return mx2_dw_free(d), -1;
 	memcpy(d->w, w, (size_t)taps * (size_t)oc);
 	for (long i = 0; i < (long)taps * oc; i++)
@@ -393,7 +549,7 @@ int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, con
 
 		for (int t = 0; t < taps; t++)
 			fold += 128 * w[(long)t * oc + o];
-		d->bf[o] = (int32_t)((uint32_t)B[o] + (uint32_t)fold);
+		d->bf[o] = T ? (int32_t)((uint32_t)B[o] + 4u * (uint32_t)fold) : (int32_t)((uint32_t)B[o] + (uint32_t)fold);
 	}
 	for (int g = 0; g < ng; g++) {
 		for (int p = 0; p < np; p++)
@@ -406,17 +562,32 @@ int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, con
 					dst[1] = tb < taps ? w[(long)tb * oc + c] : 0;
 				}
 		for (int k = 0; k < 16; k++)
-			d->bfp[g * 16 + k] = d->bf[g * 16 + perm[k]], d->flp[g * 16 + k] = Fl[g * 16 + perm[k]];
+			d->bfp[g * 16 + k] = d->bf[g * 16 + perm[k]], d->flp[g * 16 + k] = T ? 1.0f / (float)T[g * 16 + perm[k]] : Fl[g * 16 + perm[k]],
+			d->tp[g * 16 + k] = T ? T[g * 16 + perm[k]] : 1;
 	}
 	memcpy(d->b0, B, sizeof(int32_t) * (size_t)oc);
-	memcpy(d->fl0, Fl, sizeof(float) * (size_t)oc);
+	if (Fl)
+		memcpy(d->fl0, Fl, sizeof(float) * (size_t)oc);
+	if (T)
+		memcpy(d->t0, T, sizeof(int32_t) * (size_t)oc);
+	d->qsum = T != NULL;
 	d->kh = kh, d->kw = kw, d->oc = oc, d->ng = ng, d->np = np;
 	return 0;
 }
 
+int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl)
+{
+	return dw_prepare(d, w, kh, kw, oc, B, Fl, NULL);
+}
+
+int mx2_dw_prepare_qsum(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const int32_t *T)
+{
+	return dw_prepare(d, w, kh, kw, oc, B, NULL, T);
+}
+
 void mx2_dw_free(struct mx2dw *d)
 {
-	free(d->w), free(d->wi), free(d->bfp), free(d->flp), free(d->bf), free(d->b0), free(d->fl0);
+	free(d->w), free(d->wi), free(d->bfp), free(d->flp), free(d->bf), free(d->b0), free(d->fl0), free(d->tp), free(d->t0);
 	memset(d, 0, sizeof(*d));
 }
 
@@ -456,6 +627,23 @@ static inline void dw_pair(const uint8_t *a, const uint8_t *b, const int8_t *w)
 		DOTPS(10, 6, 8, DF_H) DOTPS(11, 7, 9, DF_H)
 		DADDS(0, 10, 26, DF_W) DADDS(1, 10, 27, DF_W) DADDS(2, 11, 26, DF_W) DADDS(3, 11, 27, DF_W)
 		: : "r"(pa), "r"(pb), "r"(pw) : "memory");
+}
+
+/* act 6 finish: v0..v3 = the sums (no fold), bf4 / rcp / T permuted like the lanes -> u[16] */
+static inline void dw_finish_qs(const int32_t *bf4, const float *rcp, const int32_t *T, int32_t *u)
+{
+	register const void *b __asm__("$9") = bf4;
+	register const void *f __asm__("$10") = rcp;
+	register const void *t __asm__("$11") = T;
+	register void *o __asm__("$12") = u;
+
+	__asm__ volatile(
+		LU1Q(4, 0, GP1) LU1Q(5, 16, GP1) LU1Q(6, 32, GP1) LU1Q(7, 48, GP1)
+		LU1Q(8, 0, GP2) LU1Q(9, 16, GP2) LU1Q(10, 32, GP2) LU1Q(11, 48, GP2)
+		LU1Q(12, 0, GP3) LU1Q(13, 16, GP3) LU1Q(14, 32, GP3) LU1Q(15, 48, GP3)
+		QS_ONE(0) QS_ONE(1) QS_ONE(2) QS_ONE(3)
+		SU1Q(16, 0, GP4) SU1Q(17, 16, GP4) SU1Q(18, 32, GP4) SU1Q(19, 48, GP4)
+		: : "r"(b), "r"(f), "r"(t), "r"(o) : "memory");
 }
 
 /* acc v0..v3 + bf -> t[16] (permuted channel order), v20..v23 hold the requant constants */
@@ -508,7 +696,10 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 
 					tp[ky * kw + kx] = iy < 0 || iy >= H || ix < 0 || ix >= W ? NULL : x + ((long)iy * W + ix) * ps;
 				}
-			rq_begin();
+			if (d->qsum)
+				qs_begin();
+			else
+				rq_begin();
 			dw_begin();
 			for (int g = 0; g < ng; g++) {
 				dw_zero();
@@ -518,9 +709,15 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 
 					dw_pair(a, b, d->wi + ((long)g * np + p) * 32);
 				}
-				dw_finish(d->bfp + 16 * g, d->flp + 16 * g, t);
-				for (int k = 0; k < 16; k++)
-					o[16 * g + perm[k]] = lut[t[k] + 1];
+				if (d->qsum) {		/* lut is the post table here (or NULL) */
+					dw_finish_qs(d->bfp + 16 * g, d->flp + 16 * g, d->tp + 16 * g, t);
+					for (int k = 0; k < 16; k++)
+						o[16 * g + perm[k]] = lut ? lut[t[k]] : (uint8_t)t[k];
+				} else {
+					dw_finish(d->bfp + 16 * g, d->flp + 16 * g, t);
+					for (int k = 0; k < 16; k++)
+						o[16 * g + perm[k]] = lut[t[k] + 1];
+				}
 			}
 #else
 			memset(acc, 0, sizeof(int32_t) * (size_t)oc);
@@ -532,7 +729,15 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 					for (int c = 0; c < oc; c++)
 						acc[c] += wr[c] * (iy < 0 || iy >= H || ix < 0 || ix >= W ? padval : x[((long)iy * W + ix) * ps + c]);
 				}
-			rq_row(acc, d->b0, d->fl0, lut, o, oc);
+			if (d->qsum) {
+				for (int c = 0; c < oc; c++) {
+					int v = qs_one((int32_t)(4u * (uint32_t)acc[c] + (uint32_t)d->b0[c]), 1.0f / (float)d->t0[c], d->t0[c]);
+
+					o[c] = lut ? lut[v] : (uint8_t)v;
+				}
+			} else {
+				rq_row(acc, d->b0, d->fl0, lut, o, oc);
+			}
 #endif
 		}
 }

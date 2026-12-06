@@ -150,6 +150,31 @@ static int dw_test(int cases)
 			printf("DIFF dw case %d: %dx%d/%d pad %d+%d oc %d on %dx%d ps %d padval %d mode %d\n", n, kh, kw, stride, pad, px, oc, H, W, ps, padval, mode);
 			bad++;
 		}
+		{
+			int32_t *Tq = malloc(sizeof(int32_t) * (size_t)oc);
+			uint8_t post[256];
+
+			for (int i = 0; i < 256; i++)
+				post[i] = (uint8_t)rnd();
+			for (int o = 0; o < oc; o++)
+				Tq[o] = 1 + (int32_t)(rnd() % (1u << (rnd() % 22))), B[o] = (int32_t)(rnd() % 2000000) - 1000000;
+			if (mx2_qsum_safe(w, kh * kw, oc, 1, B, Tq)) {
+				struct mx2dw dq;
+
+				if (mx2_dw_prepare_qsum(&dq, w, kh, kw, oc, B, Tq)) {
+					printf("dw qsum prepare failed\n");
+					return 1;
+				}
+				nna_requant_qsum_ref(S, OH * OW, oc, B, Tq, n & 1 ? post : NULL, qa);
+				mx2_dw_lut(&dq, stride, pad, px, padval, x, H, W, ps, n & 1 ? post : NULL, qb);
+				if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
+					printf("DIFF dw qsum case %d: %dx%d/%d pad %d+%d oc %d on %dx%d\n", n, kh, kw, stride, pad, px, oc, H, W);
+					bad++;
+				}
+				mx2_dw_free(&dq);
+			}
+			free(Tq);
+		}
 		done++;
 		mx2_dw_free(&d), free(w), free(x), free(qa), free(qb), free(S), free(B), free(Fl);
 	}
@@ -229,7 +254,7 @@ int main(int argc, char **argv)
 				lut[i] = (uint8_t)rnd();
 			for (int o = 0; o < oc; o++)
 				Bq[o] = (int32_t)(rnd() % 20000) - 10000, Fq[o] = (float)(1 + rnd() % 1000) / 1000.0f * mag;
-			struct mx2rq rq = { Bq, Fq, lut };
+			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL };
 
 			mx2_requant_lut(S, OH * OW, oc, Bq, Fq, lut, qa);
 			mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
@@ -238,6 +263,29 @@ int main(int argc, char **argv)
 				bad++;
 			}
 			free(Bq), free(Fq), free(qa), free(qb);
+		}
+		{	/* act 6: the fused vector requant against the 64-bit definition */
+			int32_t *Bq = malloc(sizeof(int32_t) * (size_t)oc), *Tq = malloc(sizeof(int32_t) * (size_t)oc);
+			uint8_t post[256], *qa = malloc((size_t)OH * OW * oc), *qb = malloc((size_t)OH * OW * oc);
+
+			for (int i = 0; i < 256; i++)
+				post[i] = (uint8_t)rnd();
+			for (int o = 0; o < oc; o++) {
+				int sh = rnd() % 22;
+
+				Tq[o] = 1 + (int32_t)(rnd() % (1u << sh)), Bq[o] = (int32_t)(rnd() % 2000000) - 1000000;
+			}
+			if (mx2_qsum_safe(w, kh * kw, oc, ic, Bq, Tq)) {
+				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL };
+
+				nna_requant_qsum_ref(S, OH * OW, oc, Bq, Tq, rq.post, qa);
+				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
+				if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
+					printf("DIFF fused qsum case %d: %dx%d/%d pad %d+%d %d->%d on %dx%d\n", n, kh, kw, stride, pad, px, ic, oc, H, W);
+					bad++;
+				}
+			}
+			free(Bq), free(Tq), free(qa), free(qb);
 		}
 		done++;
 		mx2_free(&c), free(sc), free(w), free(x), free(S), free(R);

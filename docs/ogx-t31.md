@@ -209,3 +209,28 @@ multiply, clamp, round to nearest even), so the bytes are the same, and `mx2test
 scales 1e-12 to 1e9 and rounding ties. The `-T` requant share counts only the convs that are not fused.
 Where the time goes now (`-TT`): stem 33 ms (scalar im2col, ic = 3), dense sums the rest. Next levers: stem, the dense kernel (about 1.5 of 3.5
 GMAC/s), sharing identical SiLU LUTs (memory: 12.7 MB vs `ojzdl` 3.0 MB).
+
+### Where the remaining time is (budget by op class), Wyze v3, yoloxn, raptor stopped
+
+`ogx-t31 -e mxu2 -TT -n 8` joined with each op's MACs (`ogx.py` reader) against `ojzdlrun -n 10 -t` on `yoloxn-v1_t31.bin` (ojzdl layer types: 46 first/general
+conv, 53 1x1, 73 depthwise, 51 heads, 71 concat, 78 add; per-layer sum 99.8 ms, forward 101.6 min). Measured at 313 ms, before the vector xor pass below.
+
+| class | ops | GMAC | OGX ms | OGX GMAC/s | ojzdl ms | gap ms |
+|---|---|---|---|---|---|---|
+| 1x1 conv | 73 | 0.302 | 197.6 | 1.53 | 61.7 | 135.9 |
+| depthwise | 37 | 0.015 | 63.5 | 0.23 | 16.5 | 47.0 |
+| stem (ic 3) | 1 | 0.014 | 33.0 | 0.44 | 5.7 | 27.3 |
+| add | 7 | 0.000 | 7.0 | - | 1.6 | 5.4 |
+| head convs (float out) | 3 | 0.009 | 6.8 | 1.38 | 9.3 | -2.5 |
+| concat/slice/pool/resize | 17 | 0.000 | 5.4 | - | 5.0 | 0.4 |
+| total | 138 | 0.341 | 313.3 | | 99.8 | 213.5 |
+
+The 1x1 convs run at 0.72 GMAC/s for ic <= 32, 1.57 for ic 33..64, 2.15 for ic 65..128 and 2.57 above: the small-ic convs (80x104 and 40x52 maps) pay a
+fixed cost per block that the large ones amortise. Knockouts (throwaway builds that give wrong output, never committed; 313.4 ms baseline): skipping the
+strip fill saves 61 ms (20%), storing `t & 0xff` instead of the LUT lookup saves 36 ms (11%).
+Done from that: a vector xor pass for the fill (`xor80_v`: LU1Q, XORIB, SU1Q, 64 bytes per step) and one pass over a whole strip for 1x1 / stride 1 convs:
+**313 -> 287 ms**. (Folding the xor into the dot kernel instead was no faster: the xor is repeated per 4-channel output block, so it grows with oc.)
+Expect a floor above 1x ojzdl: it accumulates in int16 and requantizes in integers on a low-bit QAT model, OGX needs exact int32 sums (DOTPS.h plus a DADDS.w
+widen per 16 MACs, about twice the instructions per MAC before the horizontal sums). Closing the last factor is a decision, not only a kernel: accept about
+1.5-2x, keep ojzdl for yoloxn on the T31 and use OGX for new models, or make the QSUM blob the default (a 256-byte post table instead of a 32 KB LUT, so a
+vector act-6 requant removes the gather; costs the 0.29 AP50 drop already on the open-decisions list).

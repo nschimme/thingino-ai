@@ -52,8 +52,8 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
 
 ## Next steps
 
-- **T31 speed (the road to retiring `ojzdl` on the T31).** Wyze v3, yoloxn, `-e mxu2`, raptor stopped: 776 -> **311 ms** per frame this
-  session (yolov9-t 776 -> 444 ms) against **102 ms** for `ojzdl` on `yoloxn-v1_t31.bin` (3.0x; it was 7.5x), heads bit-exact to `-e cpu`.
+- **T31 speed (the road to retiring `ojzdl` on the T31).** Wyze v3, yoloxn, `-e mxu2`, raptor stopped: 776 -> **287 ms** per frame this
+  session (yolov9-t 776 -> 401 ms) against **102 ms** for `ojzdl` on `yoloxn-v1_t31.bin` (3.0x; it was 7.5x), heads bit-exact to `-e cpu`.
   Done: requant fused into the conv strip loop, requant on the MXU2 vector float unit, depthwise on MXU2 with the requant fused
   (`docs/ogx-t31.md`, "T31 speed, 2026-12"). The parity bar is speed inside rvd, so re-time after each lever. How to measure: stop everything with
   `/etc/init.d/S31raptor stop` (a lone `raptorctl rvd stop` is not enough: a supervisor brought rvd back mid-run), `ogx-t31.mips -e mxu2 -T -n 8
@@ -61,22 +61,24 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   Gate for every step: `-c` 0 differ (yoloxn, and yolov9-t `full.ogx`), `mx2test` on the board and the host, the heads' md5, `nntest-t31.mips
   -e mxu2 -G outN inN.rgb model.ogx` on the package golden, `gate.sh` (FULL=1 + YOLOX). ojzdl's per-layer times (`-t`) line up with `ogx -TT`
   (same architecture): its stem is 5.7 ms against 33 ms here, and its 1x1 convs take 0.4-1.0 ms where ours take 5-10 ms.
-  What can still close the 210 ms, in this order; start each with a *knockout* timing (a temporary build that skips the step and gives wrong
-  output, never committed) to measure the payoff before writing the kernel:
-  1. Locate the gap layer by layer (`ojzdlrun -t` next to `ogx -TT`): that turns this list into numbers.
-  2. The scalar im2col in every dense conv (a byte-by-byte copy and XOR of the whole input before the dot product). A new kernel variant for
-     1x1 / stride 1 / `ps == ic` / `ic % 16 == 0` that reads `x` directly and applies XORIB to each loaded vector (a new function, do not edit
-     the shared `ojzdl` kernels: their gate cannot run here). Structural version: keep T31 intermediates in XORed form end to end (pre-XORed
-     LUTs, a re-indexed Add LUT; copies unaffected; MaxPool keeps its order under signed compare).
-  3. The LUT gather (a scalar lookup per output byte into a 32 KB table per conv; check the T31's L1D size). Knockout: store `t & 0xff`. Then
-     count the distinct tables and check whether yoloxn's ReLU / identity tables are affine (or two-piece) in `t`: if so, compute the table step
-     with the same float operations in vector form (exact, checked in `mx2test` against `nna_requant_silu`), which removes the gather and about
-     3.5 MB of tables (the memory row: 12.7 MB vs 3.0 MB); if not, share identical tables.
-  4. The stem: 33 ms (11%). An `ojzdl_first`-style row kernel over a pre-padded, pre-XORed copy of the image, exact int32 widening.
-  5. The dense kernel's shape: `ojzdl_head4x4_mxu2` pays a fixed cost per 4x4 block (16 zeroings, control loads, horizontal lane sums) that
-     dominates at ic 16/32/64. Compute GMAC/s per op from `-TT`; if small-ic convs lag, keep output channels in lanes and accumulate with
-     DADDS.w, no horizontal sums.
-  6. Add: 11 ms through a 64 KB scalar LUT; a vector form of the exact `nna_add` arithmetic, as for the requant.
+  Budget by op class (docs/ogx-t31.md, measured at 313 ms; now 287 ms after the vector xor pass; ojzdl 102): gap = 1x1 convs 136 ms (OGX 0.7 GMAC/s at
+  ic <= 32, 2.5 at ic > 128), depthwise 47 ms, stem 27 ms, add 5 ms. Knockouts: the strip fill was 61 ms (now about 35 ms less), the LUT gather is 36 ms.
+  What can still close the gap, in this order (start each with a knockout timing: a temporary build that skips the step and gives wrong output, never
+  committed; re-time and re-run all gates after each):
+  1. The small-ic 1x1 convs (ic <= 64: 44 ops, about 130 ms at 0.7-1.6 GMAC/s): `ojzdl_head4x4_mxu2` pays a fixed cost per 4x4 block (16 zeroings,
+     control loads, horizontal lane sums). Write a kernel (a new function; do not edit the shared `ojzdl` kernels, their gate cannot run here) that keeps
+     output channels in lanes and accumulates with DADDS.w, no horizontal sums.
+  2. The LUT gather (36 ms) and tables: store `t & 0xff` is the knockout. Count the distinct tables and check whether yoloxn's ReLU / identity tables are
+     affine (or two-piece) in `t`: if so compute the table step with the same float operations in vector form (exact, checked in `mx2test` against
+     `nna_requant_silu`), which removes the gather and about 3.5 MB of tables (memory row: 12.7 MB vs 3.0 MB); if not, share identical tables. A vector
+     act-6 (QSUM) requant is the other route (see the decision below).
+  3. Depthwise (47 ms gap): per-pixel tap pointers and two asm statements per tap pair; process 2 pixels per call and keep weights in registers across
+     pixels.
+  4. The stem (27 ms gap): an `ojzdl_first`-style row kernel over a pre-padded, pre-XORed copy of the image, exact int32 widening.
+  5. Add (5 ms) through a 64 KB scalar LUT: a vector form of the exact `nna_add` arithmetic. Keeping T31 intermediates in XORed form end to end
+     (pre-XORed LUTs, a re-indexed Add LUT) would also drop the xor pass.
+  Floor: expect about 1.5-2x ojzdl, not 1x (it accumulates in int16 and requantizes in integers; OGX needs exact int32 sums). The last factor is a
+  decision for the maintainers: accept it, keep ojzdl for yoloxn on the T31 and use OGX for new models, or make the QSUM blob the default.
   Settle whether 3x is good enough to retire `ojzdl` on the T31 (parity table in `docs/ogx-t31.md`); check that yolov9 really cannot go through
   `ojzdl` on the T31 (the "magik crashes" note is about the T41 toolchain).
 - **T41:** the remaining per-op gap to the venus path on yoloxt is the stem (7.0 vs 5.9 ms with `--qsum`).
