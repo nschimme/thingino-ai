@@ -231,6 +231,4 @@ strip fill saves 61 ms (20%), storing `t & 0xff` instead of the LUT lookup saves
 Done from that: a vector xor pass for the fill (`xor80_v`: LU1Q, XORIB, SU1Q, 64 bytes per step) and one pass over a whole strip for 1x1 / stride 1 convs:
 **313 -> 287 ms**. (Folding the xor into the dot kernel instead was no faster: the xor is repeated per 4-channel output block, so it grows with oc.)
 Expect a floor above 1x ojzdl: it accumulates in int16 and requantizes in integers on a low-bit QAT model, OGX needs exact int32 sums (DOTPS.h plus a DADDS.w
-widen per 16 MACs, about twice the instructions per MAC before the horizontal sums). Closing the last factor is a decision, not only a kernel: accept about
-1.5-2x, keep ojzdl for yoloxn on the T31 and use OGX for new models, or make the QSUM blob the default (a 256-byte post table instead of a 32 KB LUT, so a
-vector act-6 requant removes the gather; costs the 0.29 AP50 drop already on the open-decisions list).
+widen per 16 MACs, about twice the instructions per MAC before the horizontal sums). **Decision (owner, 2026-12-06):** `ojzdl` is frozen (no new work; it stays the shipping T31 backend through raptor-hal#31 until an OGX backend passes the gate) and OGX is the maintained T31 path, with a speed target of about 1.5x `ojzdl` (~150 ms on yoloxn). The QSUM blob is not a speed route on the T31 (401-413 ms against 287-294 ms for the default blob, even with the fused vector act-6 requant). Plan and order: `tools/onnx2ogx/HANDOFF.md` (vector requant stage 2, then the ic <= 64 1x1 kernel).

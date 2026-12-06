@@ -2,8 +2,8 @@
 
 OGX runs a general ONNX model on the Ingenic T41 NNA (and on the T31 MXU2 and a scalar C fallback)
 without going through the closed `magik` toolchain: `convert.py` turns an ONNX model into an `.ogx`
-blob, `tools/onna/ogx.c` executes it. This file is the short public status. The long lab notebook is
-`README.md` (read its last two sections; the earlier ones are history). Format, API and package
+blob, `tools/ogx/ogx.c` executes it. This file is the short status for whoever resumes the work (it is removed before merge: see the last step
+below). The long lab notebook is `docs/ogx-notes.md` (read its last two sections; the earlier ones are history). Format, API and package
 documents live in `docs/` (`ogx-format.md`, `ogx-nn-api.md`, `ogx-package.md`, `ogx-t31.md`).
 
 ## What exists
@@ -11,11 +11,11 @@ documents live in `docs/` (`ogx-format.md`, `ogx-nn-api.md`, `ogx-package.md`, `
 | Piece | Where |
 |---|---|
 | ONNX -> OGX converter (Conv+act fusion, clamp chains, depthwise, grouped, ConvTranspose x2, BatchNorm folding, refusal by op name) | `convert.py`, `quant.py`, `ogx.py` (NumPy golden) |
-| Executor: `-e cpu`, `-e mxu2` (T31), `-e oracle` (QEMU NNA, local only), `-e nna` (device) | `tools/onna/ogx.c`, `ogxmain.c`, `conv_mxu2.c` |
-| Generic NN API (`nn_load / nn_inputs / nn_outputs / nn_run / nn_free`) | `tools/onna/nn.h`, `nn.c`, `docs/ogx-nn-api.md` |
+| Executor: `-e cpu`, `-e mxu2` (T31), `-e oracle` (QEMU NNA, local only), `-e nna` (device) | `tools/ogx/ogx.c`, `ogxmain.c`, `conv_mxu2.c`, `dot_mxu2.c` |
+| Generic NN API (`nn_load / nn_inputs / nn_outputs / nn_run / nn_free`) | `tools/ogx/nn.h`, `nn.c`, `docs/ogx-nn-api.md` |
 | Model package (build, verify, tamper check) | `mkpackage.py`, `docs/ogx-package.md` |
-| Decoders (YOLOv9 DFL, YOLOX anchors) and the one-process pipeline | `ogxdec*.c`, `tools/onna/pipeline.c` |
-| Regression gates | `yolov9_gate.sh` (`FULL=1`, and `YOLOX="model.onnx model.conf"` for `yolox_gate.sh`) |
+| Decoders (YOLOv9 DFL, YOLOX anchors) and the one-process pipeline | `tools/ogx/ogxdec*.c`, `tools/ogx/pipeline.c` |
+| Regression gates | `yolov9_gate.sh` (`FULL=1`, and `YOLOX="model.onnx model.conf"` also runs `yolox_gate.sh`); `yolox_gate.sh` alone needs `make -C tools/ogx ORACLE=1 ogx` first |
 
 Models: `yoloxn` v1 (Apache-2.0, the default detector) and `yolov9-t` (test model; its weights licence
 is unverified). Opt-in `convert.py --qsum` (act 6) lets the NNA requantize.
@@ -52,35 +52,37 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
 
 ## Next steps
 
-- **T31 speed (the road to retiring `ojzdl` on the T31).** Wyze v3, yoloxn, `-e mxu2`, raptor stopped: 776 -> **287 ms** per frame this
-  session (yolov9-t 776 -> 401 ms) against **102 ms** for `ojzdl` on `yoloxn-v1_t31.bin` (3.0x; it was 7.5x), heads bit-exact to `-e cpu`.
-  Done: requant fused into the conv strip loop, requant on the MXU2 vector float unit, depthwise on MXU2 with the requant fused
-  (`docs/ogx-t31.md`, "T31 speed, 2026-12"). The parity bar is speed inside rvd, so re-time after each lever. How to measure: stop everything with
-  `/etc/init.d/S31raptor stop` (a lone `raptorctl rvd stop` is not enough: a supervisor brought rvd back mid-run), `ogx-t31.mips -e mxu2 -T -n 8
-  yoloxn.ogx yf400.rgb out`, compare with `ojzdlrun.mips -n 20 [-t] yoloxn-v1_t31.bin yf400.rgb out`, restore with `/etc/init.d/S31raptor start`.
-  Gate for every step: `-c` 0 differ (yoloxn, and yolov9-t `full.ogx`), `mx2test` on the board and the host, the heads' md5, `nntest-t31.mips
-  -e mxu2 -G outN inN.rgb model.ogx` on the package golden, `yolov9_gate.sh` (FULL=1 + YOLOX). ojzdl's per-layer times (`-t`) line up with `ogx -TT`
-  (same architecture): its stem is 5.7 ms against 33 ms here, and its 1x1 convs take 0.4-1.0 ms where ours take 5-10 ms.
-  Budget by op class (docs/ogx-t31.md, measured at 313 ms; now 287 ms after the vector xor pass; ojzdl 102): gap = 1x1 convs 136 ms (OGX 0.7 GMAC/s at
-  ic <= 32, 2.5 at ic > 128), depthwise 47 ms, stem 27 ms, add 5 ms. Knockouts: the strip fill was 61 ms (now about 35 ms less), the LUT gather is 36 ms.
-  What can still close the gap, in this order (start each with a knockout timing: a temporary build that skips the step and gives wrong output, never
-  committed; re-time and re-run all gates after each):
-  1. The small-ic 1x1 convs (ic <= 64: 44 ops, about 130 ms at 0.7-1.6 GMAC/s): `ojzdl_head4x4_mxu2` pays a fixed cost per 4x4 block (16 zeroings,
-     control loads, horizontal lane sums). Write a kernel (a new function; do not edit the shared `ojzdl` kernels, their gate cannot run here) that keeps
-     output channels in lanes and accumulates with DADDS.w, no horizontal sums.
-  2. The LUT gather (36 ms) and tables: store `t & 0xff` is the knockout. Count the distinct tables and check whether yoloxn's ReLU / identity tables are
-     affine (or two-piece) in `t`: if so compute the table step with the same float operations in vector form (exact, checked in `mx2test` against
-     `nna_requant_silu`), which removes the gather and about 3.5 MB of tables (memory row: 12.7 MB vs 3.0 MB); if not, share identical tables. A vector
-     act-6 (QSUM) requant is the other route (see the decision below).
-  3. Depthwise (47 ms gap): per-pixel tap pointers and two asm statements per tap pair; process 2 pixels per call and keep weights in registers across
-     pixels.
-  4. The stem (27 ms gap): an `ojzdl_first`-style row kernel over a pre-padded, pre-XORed copy of the image, exact int32 widening.
-  5. Add (5 ms) through a 64 KB scalar LUT: a vector form of the exact `nna_add` arithmetic. Keeping T31 intermediates in XORed form end to end
-     (pre-XORed LUTs, a re-indexed Add LUT) would also drop the xor pass.
-  Floor: expect about 1.5-2x ojzdl, not 1x (it accumulates in int16 and requantizes in integers; OGX needs exact int32 sums). The last factor is a
-  decision for the maintainers: accept it, keep ojzdl for yoloxn on the T31 and use OGX for new models, or make the QSUM blob the default.
-  Settle whether 3x is good enough to retire `ojzdl` on the T31 (parity table in `docs/ogx-t31.md`); check that yolov9 really cannot go through
-  `ojzdl` on the T31 (the "magik crashes" note is about the T41 toolchain).
+- **T31: freeze `ojzdl`, OGX is the maintained path (decided with the owner, 2026-12-06).** "Replace" means freeze: no new work in `tools/ojzdl`
+  (it stays in the tree; `raptor-hal#31` wraps it as the first backend and it remains the shipping T31 backend until an OGX backend, PR 5 of 5
+  above, passes the gate). Target: **about 1.5x `ojzdl` (~150 ms/frame on yoloxn)**; today 285-293 ms against ~103 ms (2.8x), heads bit-exact to `-e cpu`.
+  OGX has its own copy of the dot kernels (`tools/ogx/dot_mxu2.c`, `mxu2.h`): all kernel work goes there, never in `tools/ojzdl`.
+  Baselines (Wyze v3, yoloxn, `-e mxu2 -T -n 6`): raptor stopped 285.2 ms (conv 273.2); with the `raptor-motion-w` wrapper running 286-294 ms. Always A/B
+  back to back in the same state. Peak RSS (VmHWM, a second board): OGX default 9.6 MB, `--qsum` 6.0 MB, ojzdl 3.4 MB; the daemon has an RSS budget
+  (themactep/thingino-firmware#2367 gives no number: agree one).
+  How to measure: `/etc/init.d/S31raptor stop`, `ogx-t31.mips -e mxu2 -T -n 8 yoloxn.ogx yf400.rgb out` (`-TT` per op), `ojzdlrun.mips -n 20 [-t]
+  yoloxn-v1_t31.bin yf400.rgb out`, `/etc/init.d/S31raptor start`. Gate for every step: `-c` 0 differ (yoloxn and yolov9 `full.ogx`), `mx2test` on the
+  board and host, heads md5, `nntest-t31.mips -e mxu2 -G`, and `FULL=1 YOLOX=... yolov9_gate.sh` before every push (pull first; Small6oy also pushes here).
+  Measured split of the 273 ms conv time (knockout builds, never committed): dot ~125, fused requant ~125, strip fill ~28. `OGX_NOFUSE=1` does not isolate
+  them (writing int32 sums costs ~195 ms).
+  Savings needed: ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
+  1. **B1: vector requant stage 2 (no gather, no per-conv 32 KB LUT).** Stage 1 (`rq_t16`: add, cvt, mul, clamp, cvt, clamp) is already vector; stage 2 is a
+     scalar `lut[t+1]` byte gather (+ the t stack store and byte stores) per element. The table is a 32-segment piecewise function (`nna_silu_lut`). Fit, per
+     conv at prepare time, a vector-expressible map `t -> byte` (candidate: `clamp(cvtfs(cvts(t + k1) * a) + k2, 0, 255)`, no FADD exists in `mxu2.h`) and verify it
+     against the LUT over all 32,770 values of `t`; use it only on a perfect match, else keep the LUT. Exact by construction, no blob change. First report the fit
+     pass rate on yoloxn's A_SILU convs (host harness, before any kernel code); it decides the B1/B2 order. Then narrow 4x4 int32 to 16 bytes with SHUFV
+     (ojzdl `REQ_OUT` style), one SU1Q to the output, same change in `mx2_dw_lut`, and do not allocate `lutc` for convs that passed. Expected: more than the 36 ms
+     gather knockout (it kept the scalar load/store loop), plus ~3.5 MB less RSS. Measure.
+  2. **B2: ic <= 64 1x1 kernel** (44 ops, ~130 ms at 0.7-1.6 GMAC/s): the head4x4 kernel pays 16 zeroings, control loads and horizontal lane sums per 4x4
+     block. A specialised kernel (in `dot_mxu2.c`) with output channels in lanes and DADDS.w accumulation. Estimate 70 ms (measured-net) to ~130 ms.
+  3. Depthwise (47 ms), stem (27 ms, scalar im2col), add (5 ms through a 64 KB LUT). Overlaps B1 for depthwise.
+  4. Unproven, time-boxed: int16 accumulation (ojzdl's 1x1 kernel issues one DADDS.h per 16 MACs, ours DOTPS.h + DADDS.w; ~1.4x fewer instructions per MAC, not 2x).
+     Needs a worst-case bound (actual weights x full code range, like `mx2_qsum_safe`, never calibration statistics); likely fails with full-range per-channel
+     int8 weights. Low-bit codes would need the QAT checkpoint.
+  `--qsum` is not a speed route on the T31 (401-413 ms against 287-294); do not promote it.
+  Freeze gate: gates green, AP50 22.978 vs float 22.489, <= ~150 ms (or accepted by the owner), RSS within the agreed budget, no build dependency on `tools/ojzdl`
+  (done, except `pipeline-t31`'s NV12 resize).
+- **Before un-drafting PR #105 (Small6oy's conditions):** post this file's content to the PR description (or an issue), then `git rm` it; the PR must be taken out
+  of draft by the owner. Small6oy merges with a merge commit.
 - **T41:** the remaining per-op gap to the venus path on yoloxt is the stem (7.0 vs 5.9 ms with `--qsum`).
   `--qsum` is opt-in; making it the default is a decision on the accuracy bar (yoloxn AP50 mean dropped
   0.29 points with it).
@@ -91,8 +93,8 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   ONNX Runtime could move a maximum by an LSB).
 - **Soak:** OGX inside the real camera process tree under sustained ISP load at night (IR), and more than
   one model at once, are untested. The 60-minute run beside a live stream is reported in PR #105.
-- **Packaging:** the code is a prototype and needs a reorganisation before it can leave this branch. If it
-  moves to its own repository, use a history-preserving split of `tools/onna` and `tools/onnx2ogx`, not a copy.
+- **Packaging:** the reorganisation (tools/ogx, tools/onnx2ogx, eval/, experiments/) is done on this branch. If it
+  moves to its own repository, use a history-preserving split of `tools/ogx` and `tools/onnx2ogx`, not a copy.
 
 ## Reproduce
 
@@ -111,8 +113,8 @@ FULL=1 tools/onnx2ogx/yolov9_gate.sh $M $D/data/cal100 $D/data/ev1200
 The gate calibrates once, checks every cut (`convert.py --strict`, then C cpu / mxu2-ref / oracle against the
 golden), converts twice to check determinism, fuzzes corrupted blobs and builds and verifies the package.
 `--scales FILE` is read if present (its key hashes the model, input size, calibration files, kmax, zp), else
-calibrated and written. On a device, build with `make -C tools/onna ogx.mips ogx-nna.mips MIPSCC=...`, stop
-the camera's own NNA user first (two NNA users wedge the chip), and run `tools/onna/ogxrun.sh`.
+calibrated and written. On a device, build with `make -C tools/ogx ogx.mips ogx-nna.mips MIPSCC=...`, stop
+the camera's own NNA user first (two NNA users wedge the chip), and run `tools/ogx/ogxrun.sh`.
 
 ## Conventions and traps
 
