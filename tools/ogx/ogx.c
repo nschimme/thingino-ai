@@ -791,7 +791,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	uint8_t *fq = NULL;
 	int qsum = 0;
 
-	if (!be && g_mxu2 && !o->im2col && !getenv("OGX_NOFUSE")) {	/* conv + table requant in one strip loop */
+	if (!be && g_mxu2 && !getenv("OGX_NOFUSE")) {	/* conv + table requant in one strip loop */
 		if (o->act == A_SILU_LUT)
 			flut = o->lut;
 		else if (o->act == A_SILU && !mx_silu_tables(m, o))
@@ -886,7 +886,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	else if (o->act == A_SILU_LUT)
 		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
 	else if (o->act == A_SILU && g_mxu2 && !mx_silu_tables(m, o)) {
-		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, y->data);
+		mx2_requant_fit(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, o->lutc_amul, y->data);
 	} else if (o->act == A_SILU)
 		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
 	else

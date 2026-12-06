@@ -68,6 +68,10 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   `clamp(rint(f32(t) * a), 0, 255)` (`mx2_fit_requant`, checked over all 32,770 `t` at load; 102 of yoloxn's 111 SiLU-act convs fit; ops 32, 61, 65, 81,
   86, 91, 96, 113, 124 do not and keep the LUT; the fused depthwise path is not vectorized yet): **287.8 -> 258.6 ms** (conv 270 -> 240), heads
   md5-identical, `-c` 114/114, `mx2test` on the board 0 differ. New baseline for the next steps: 258.6 ms, ~109 ms still to find for 150.
+  B1c: the stem (op 0, 3x3/2 over 3 channels) was excluded from the fused path by the NNA's `im2col` flag, so it stored 532,480 int32 sums and requantized
+  them through the gather; the mxu2 engine does not use the im2col view, so it now fuses and takes the vector stage 2: **254 -> 245 ms with raptor
+  stopped** (`/etc/init.d/S31raptor stop`; with rvd/go2rtc running the same binaries read 330-350 ms, so always stop it and restore it), heads
+  md5-identical, `-c` 114/114.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
   fixed `perm` into the last SHUFV control, then B2.
   Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
