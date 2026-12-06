@@ -64,7 +64,13 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   board and host, heads md5, `nntest-t31.mips -e mxu2 -G`, and `FULL=1 YOLOX=... yolov9_gate.sh` before every push (pull first; Small6oy also pushes here).
   Measured split of the 273 ms conv time (knockout builds, never committed): dot ~125, fused requant ~125, strip fill ~28. `OGX_NOFUSE=1` does not isolate
   them (writing int32 sums costs ~195 ms).
-  Savings needed: ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
+  **Done (2026-12-06):** B1a shared identical SiLU LUTs between convs (VmHWM 9.7 -> 6.6 MB on the v3); B1b vector stage 2 for tables that fit
+  `clamp(rint(f32(t) * a), 0, 255)` (`mx2_fit_requant`, checked over all 32,770 `t` at load; 102 of yoloxn's 111 SiLU-act convs fit; ops 32, 61, 65, 81,
+  86, 91, 96, 113, 124 do not and keep the LUT; the fused depthwise path is not vectorized yet): **287.8 -> 258.6 ms** (conv 270 -> 240), heads
+  md5-identical, `-c` 114/114, `mx2test` on the board 0 differ. New baseline for the next steps: 258.6 ms, ~109 ms still to find for 150.
+  Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
+  fixed `perm` into the last SHUFV control, then B2.
+  Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
   1. **B1: vector requant stage 2 (no gather, no per-conv 32 KB LUT).** Stage 1 (`rq_t16`: add, cvt, mul, clamp, cvt, clamp) is already vector; stage 2 is a
      scalar `lut[t+1]` byte gather (+ the t stack store and byte stores) per element. The table is a 32-segment piecewise function (`nna_silu_lut`). Fit, per
      conv at prepare time, a vector-expressible map `t -> byte` (candidate: `clamp(cvtfs(cvts(t + k1) * a) + k2, 0, 255)`, no FADD exists in `mxu2.h`) and verify it
