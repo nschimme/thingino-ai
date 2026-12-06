@@ -1,6 +1,6 @@
 # OGX: the general model format of the T41 runtime (version 1)
 
-Written by `tools/onnx2ogx/` from ONNX, read by `tools/onna/ogx.c` (executor) and
+Written by `tools/onnx2ogx/` from ONNX, read by `tools/ogx/ogx.c` (executor) and
 `tools/onnx2ogx/ogx.py` (NumPy executor = golden). Not venus `.bin`. Little-endian throughout; every
 blob starts 64-byte aligned (MXU3 needs aligned `q`).
 
@@ -83,7 +83,7 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
 
 ## Converter op coverage vs the #2367 initial set (2026-12-04)
 `convert.py` refuses anything else before calibrating: exit status 1, `unsupported op <Op> (node '<name>')` for the first one in graph order that the
-requested outputs need. Every row below is exercised by `tools/onnx2ogx/synth_test.py` (synthetic graphs, in `gate.sh`) or by yolov9-t / yoloxn.
+requested outputs need. Every row below is exercised by `tools/onnx2ogx/synth_test.py` (synthetic graphs, in `yolov9_gate.sh`) or by yolov9-t / yoloxn.
 
 | #2367 op | Status |
 |---|---|

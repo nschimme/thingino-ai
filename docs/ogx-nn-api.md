@@ -1,7 +1,7 @@
-# The nn_* tensor API over OGX (`tools/onna/nn.h`)
+# The nn_* tensor API over OGX (`tools/ogx/nn.h`)
 
 A reference for step 1 of gtxaspec/raptor-hal#30 and for `libnn` in themactep/thingino-firmware#2367 (both proposals, nothing decided).
-It is a thin layer over `ogx.h`; `nntest` (in `gate.sh`) is its conformance test.
+It is a thin layer over `ogx.h`; `nntest` (in `yolov9_gate.sh`) is its conformance test.
 
 ```c
 nn_engine_open("cpu" | "oracle" | "nna");        // once per process, before the first load
@@ -25,4 +25,4 @@ nn_free(h);
 
 Not in this version: more than one input tensor (refused at load), audio-specific front-ends, state tensors (M2, paused), an `nn_describe()` for conformance
 across backends (the golden vectors and `ogx_cmp.py` do that today). The ONNX -> package side is `tools/onnx2ogx/convert.py` (determinism and named op
-refusal are in `gate.sh`); the package layout is item 4.
+refusal are in `yolov9_gate.sh`); the package layout is item 4.

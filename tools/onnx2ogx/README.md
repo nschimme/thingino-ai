@@ -41,14 +41,14 @@ with `tools/nnaop/rqall.py` on a yolov5n `.bin` when one is at hand.
 
 ## M1 vertical slice: stem (+ layer 2) of yolov9-t, ONNX -> OGX -> golden -> C -> NNA oracle
 Format: `docs/ogx-format.md`. Pieces: `convert.py` (ONNX -> OGX, per-channel int8, calibration with
-onnxruntime), `ogx.py` (writer/reader + NumPy golden), `tools/onna/ogx.c` (executor on `nnaeng` +
+onnxruntime), `ogx.py` (writer/reader + NumPy golden), `tools/ogx/ogx.c` (executor on `nnaeng` +
 `nnacpu`), `ogx_cmp.py` (golden vs C).
 
 ```
 python3 convert.py yolov9-t-v22-best_320.onnx s2.ogx --layers 2     # also prints error vs float ONNX
 make -C tools/onna ogx                                               # CPU engine
-python3 -I ogx_cmp.py s2.ogx ../onna/ogx img.rgb                     # C -e cpu == golden
-make -C tools/onna ORACLE=1 ogx && python3 -I ogx_cmp.py -e oracle s2.ogx ../onna/ogx img.rgb
+python3 -I ogx_cmp.py s2.ogx ../ogx/ogx img.rgb                     # C -e cpu == golden
+make -C tools/ogx ORACLE=1 ogx && python3 -I ogx_cmp.py -e oracle s2.ogx ../ogx/ogx img.rgb
 ```
 Results (synthetic 320x320 images):
 - vs the float ONNX (onnxruntime), dequantized output: 1 layer max 1.2 LSB (mean 0.26), 2 layers
@@ -145,7 +145,7 @@ convert asserts `S + B` cannot overflow int32). Verified:
 - C `-e cpu` and `-e oracle -c` == golden on all six float32 head outputs, **bitwise** (`ogx_cmp.py`);
   per-layer: worst conv 0.86 LSB, Add 0.74, head 0.502 `s_acc` (bias rounding <= 0.5), copy ops exact;
   19 shared scale classes, worst member keeps 6.7 effective bits.
-- `tools/onna/ogxdec.c`: DFL decode (softmax over 16 bins x 4 sides, anchors = cell centres, row-major
+- `tools/ogx/ogxdec.c`: DFL decode (softmax over 16 bins x 4 sides, anchors = cell centres, row-major
   levels in order, strides 8/16/32, sigmoid class scores) + class-agnostic NMS (IoU 0.4). Tested on its own
   (`dec_test.py`): anchor/stride assumptions match the constants inside the ONNX; fed onnxruntime's float
   raw heads, boxes agree to <= 1.8e-4 px and scores to 1.5e-7 (the box difference is the last-ulp
@@ -154,6 +154,6 @@ convert asserts `S + B` cannot overflow int32). Verified:
 - Real integer pipeline end to end (`e2e_real.py`: image -> .ogx via C `-e cpu` -> C decode), 300 held-out
   images vs the float ONNX, t = 0.6: recall 95.7% [92.2, 97.6], 0.023 new FP/img, mean score delta -0.003; the
   fake-quant simulator on the same images: 96.5%, 0.020, so the simulator was a faithful proxy.
-Gate: `FULL=1 gate.sh model.onnx caldir evaldir` runs all of it. Not yet: `nna_vrq` check of fitted tables,
+Gate: `FULL=1 yolov9_gate.sh model.onnx caldir evaldir` runs all of it. Not yet: `nna_vrq` check of fitted tables,
 `ogx -e nna` (CPU0 pinning + `nna_pin_isp_cpu0`), the fused `nna_rq` requant, per-model-size memory arena,
 real Wyze frames.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
-"""The C anchor decode (tools/onna/ogxdec5.c) against yolox_dec.py on the float ONNX heads:
+"""The C anchor decode (tools/ogx/ogxdec5.c) against yolox_dec.py on the float ONNX heads:
   dec5_test.py model.onnx model.conf imgdir ogxdec5_binary [N] [conf]
 Same detections (count, class), boxes within 1e-2 px, scores within 1e-5."""
 import os, subprocess, sys, tempfile

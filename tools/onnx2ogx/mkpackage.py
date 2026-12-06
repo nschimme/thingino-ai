@@ -4,7 +4,7 @@
 """Build and verify a model package in the layout of thingino-firmware#2367 (a proposal), with one OGX target for both chips:
 
   mkpackage.py build  --onnx M.onnx --conf M.conf --cal DIR --eval DIR --license FILE --out PKGDIR [--name N] [--version V]
-  mkpackage.py verify PKGDIR --cal DIR [--nntest tools/onna/nntest] [--engine cpu]
+  mkpackage.py verify PKGDIR --cal DIR [--nntest tools/ogx/nntest] [--engine cpu]
 
   PKGDIR/manifest.json  LICENSE  SHA256SUMS
          source/model.onnx  source/convert.json   (tool commit, library versions, command, a sha256 per calibration file, blob hash)
@@ -44,7 +44,7 @@ def versions():
 def git_state():
     try:
         c = subprocess.run(['git', '-C', HERE, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
-        dirty = bool(subprocess.run(['git', '-C', HERE, 'status', '--porcelain', '--', HERE, os.path.join(HERE, '..', 'onna')],
+        dirty = bool(subprocess.run(['git', '-C', HERE, 'status', '--porcelain', '--', HERE, os.path.join(HERE, '..', 'ogx'), os.path.join(HERE, '..', 'onna')],
                                     capture_output=True, text=True).stdout.strip())
         return dict(commit=c, dirty=dirty)
     except (OSError, subprocess.CalledProcessError):
@@ -125,7 +125,7 @@ def build(a):
                       dtype='f32' if m.tensors[t].dtype == ogx.F32 else 'u8') for t in outs],
         postprocess=dict(type='yolo_anchor', classes=cf['class_names'].split(','), input=cf['input'],
                          anchors={s: [int(v) for v in cf[f'anchors_{s}'].split(',')] for s in (8, 16, 32)},
-                         nms_iou=0.45, decoder='tools/onna/ogxdec5.c'),
+                         nms_iou=0.45, decoder='tools/ogx/ogxdec5.c'),
         thresholds=dict(class_thresholds_percent=[int(v) for v in cf['class_thresholds'].split(',')], tuned_for='legacy venus/jzdl .bin scores',
                         note='UNVERIFIED for OGX: OGX scores run about 0.06 above the legacy runtimes; retune before relying on them (docs/ogx-t31.md)'),
         quant=dict(scheme='activations u8 asymmetric (scale class + zero point per tensor group), weights int8 per output channel',
@@ -191,7 +191,7 @@ if __name__ == '__main__':
     v = sp.add_parser('verify')
     v.add_argument('pkg')
     v.add_argument('--cal', required=True)
-    v.add_argument('--nntest', default=os.path.join(HERE, '..', 'onna', 'nntest'))
+    v.add_argument('--nntest', default=os.path.join(HERE, '..', 'ogx', 'nntest'))
     v.add_argument('--engine', default='cpu')
     a = ap.parse_args()
     {'build': build, 'verify': verify}[a.cmd](a)

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
-# Regression gate for the OGX path (run before every commit):
+# Regression gate for the OGX path (YOLOv9 / SiLU models; yolox_gate.sh is the yoloxn gate, and FULL=1 + YOLOX=... here runs both) (run before every commit):
 #   1. silu_table self-test and silu_cmp: Python == compiled nnacpu.c (PWL table and exact LUT)
 #   2. for each --until cut: convert --strict (per-layer converter error, copy ops exact), then
 #      ogx_cmp: C -e cpu == golden, C -e oracle -c (NNA engine) == golden
@@ -17,7 +17,7 @@ set -o pipefail
 ONNX=$1; CAL=$2; EVAL=$3
 ACT=${ACT:-pwl}
 HERE=$(cd "$(dirname "$0")" && pwd)
-ONNA=$HERE/../onna
+OGX=$HERE/../ogx
 # a cut is one tensor or several joined with "+" (several model outputs)
 CUTS=${CUTS:-"/m/model.0/act/Mul_output_0 /m/model.2/cv4/act/Mul_output_0 /m/model.3/cv1/act/Mul_output_0 /m/model.4/cv4/act/Mul_output_0 /m/model.22/cv5/act/Mul_output_0"}
 QNNA=${QEMU_NNA_C:-$HOME/gitprojects/qemu/hw/misc/ingenic-nna.c}
@@ -35,8 +35,8 @@ cmp "$W/d1.json" "$W/d2.json" || { echo "calibration is NOT deterministic (scale
 echo "deterministic: $(sha256sum < "$W/d1.ogx" | cut -c1-16) (blob and scales)"
 rm -f "$W"/d1.* "$W"/d2.*
 echo "== build ogx (plain CPU build, as ogx.mips; then with the oracle)"
-make -s -B -C "$ONNA" ogx ogxmulti
-make -s -B -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogx
+make -s -B -C "$OGX" ogx ogxmulti
+make -s -B -C "$OGX" ORACLE=1 QEMU_NNA_C="$QNNA" ogx
 for U in $CUTS; do
 	echo "== cut $U"
 	python3 "$HERE/convert.py" "$ONNX" "$W/m.ogx" --until $(echo "$U" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$SCALES" --act $ACT --check 2 --strict | grep -E "worst conv|SQNR|ops,"
@@ -47,11 +47,11 @@ import quant
 quant.load_dir(sys.argv[3])[0].tofile(sys.argv[2] + '/img.rgb')
 PY
 	for E in cpu mxu2-ref oracle; do
-		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/m.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
+		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/m.ogx" "$OGX/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 	done
 done
 echo "== op coverage on synthetic graphs (ReLU6 both Clip forms, Sigmoid, BatchNorm fold; named refusals)"
-python3 "$HERE/synth_test.py" "$CAL" "$EVAL" "$ONNA/ogx" cpu,oracle | tail -n 18
+python3 "$HERE/synth_test.py" "$CAL" "$EVAL" "$OGX/ogx" cpu,oracle | tail -n 18
 if [ "${FULL:-0}" = 1 ]; then
 	# the whole network: six raw float head outputs (A_HEAD) bitwise on both engines, then the C decode
 	# against onnxruntime and the real integer pipeline end to end (set HEADS="six tensors" for other models)
@@ -65,30 +65,30 @@ import quant
 quant.load_dir(sys.argv[3])[0].tofile(sys.argv[2] + '/img.rgb')
 PY
 	for E in cpu mxu2-ref oracle; do
-		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/full.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
+		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/full.ogx" "$OGX/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 	done
 	PYTHONHASHSEED=777 python3 "$HERE/convert.py" "$ONNX" "$W/full2.ogx" --until $HEADS --cal "$CAL" --eval "$EVAL" --scales "$W/full2.json" --act $ACT >/dev/null
 	cmp "$W/full.ogx" "$W/full2.ogx" || { echo "full-network blob is NOT deterministic"; exit 1; }
 	echo "full network deterministic: $(sha256sum < "$W/full.ogx" | cut -c1-16)"
-	make -s -C "$ONNA" ogxdec
-	python3 "$HERE/dec_test.py" "$ONNX" "$EVAL" "$ONNA/ogxdec" 20 | tail -n 2
+	make -s -C "$OGX" ogxdec
+	python3 "$HERE/dec_test.py" "$ONNX" "$EVAL" "$OGX/ogxdec" 20 | tail -n 2
 	# multi-model: the whole network + a cut in one process, interleaved, then 12 load/run/free cycles
 	python3 "$HERE/convert.py" "$ONNX" "$W/cut.ogx" --until /m/model.22/cv5/act/Mul_output_0 --cal "$CAL" --eval "$EVAL" --scales "$SCALES" --act $ACT >/dev/null
-	make -s -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogxmulti
+	make -s -C "$OGX" ORACLE=1 QEMU_NNA_C="$QNNA" ogxmulti
 	for E in cpu oracle; do
-		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 2
-		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | grep "interleaved x3: 0 outputs differ" >/dev/null || { echo "ogxmulti $E FAILED"; exit 1; }
+		"$OGX/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 2
+		"$OGX/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | grep "interleaved x3: 0 outputs differ" >/dev/null || { echo "ogxmulti $E FAILED"; exit 1; }
 	done
 	# the nn_* API (nn.h): descriptions, outputs == ogx.h, bad input fails cleanly, interleaved, reloads
-	make -s -B -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" nntest
+	make -s -B -C "$OGX" ORACLE=1 QEMU_NNA_C="$QNNA" nntest
 	for E in cpu mxu2-ref oracle; do
-		"$ONNA/nntest" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 1 | grep "nntest ok" >/dev/null || { echo "nntest $E FAILED"; exit 1; }
+		"$OGX/nntest" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 1 | grep "nntest ok" >/dev/null || { echo "nntest $E FAILED"; exit 1; }
 	done
 	echo "nntest ok (cpu, oracle)"
 	# corrupted blobs (truncations, bad magic, bit flips) under ASan + UBSan: refused or loaded, never a crash or a leak
-	make -s -B -C "$ONNA" nntest-asan
+	make -s -B -C "$OGX" nntest-asan
 	for E in cpu mxu2-ref; do
-		"$ONNA/nntest-asan" -e $E -F "$W/img.rgb" "$W/cut.ogx" 2>&1 | grep -E "^fuzz:|nntest ok|ERROR|SUMMARY|FAIL" | tee "$W/fuzz.txt"
+		"$OGX/nntest-asan" -e $E -F "$W/img.rgb" "$W/cut.ogx" 2>&1 | grep -E "^fuzz:|nntest ok|ERROR|SUMMARY|FAIL" | tee "$W/fuzz.txt"
 		grep -q "nntest ok" "$W/fuzz.txt" && ! grep -qE "ERROR|SUMMARY|FAIL" "$W/fuzz.txt" || { echo "nntest-asan $E FAILED"; exit 1; }
 	done
 fi

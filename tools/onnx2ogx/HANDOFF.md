@@ -15,7 +15,7 @@ documents live in `docs/` (`ogx-format.md`, `ogx-nn-api.md`, `ogx-package.md`, `
 | Generic NN API (`nn_load / nn_inputs / nn_outputs / nn_run / nn_free`) | `tools/onna/nn.h`, `nn.c`, `docs/ogx-nn-api.md` |
 | Model package (build, verify, tamper check) | `mkpackage.py`, `docs/ogx-package.md` |
 | Decoders (YOLOv9 DFL, YOLOX anchors) and the one-process pipeline | `ogxdec*.c`, `tools/onna/pipeline.c` |
-| Regression gates | `gate.sh` (`FULL=1`, and `YOLOX="model.onnx model.conf"` for `yolox_gate.sh`) |
+| Regression gates | `yolov9_gate.sh` (`FULL=1`, and `YOLOX="model.onnx model.conf"` for `yolox_gate.sh`) |
 
 Models: `yoloxn` v1 (Apache-2.0, the default detector) and `yolov9-t` (test model; its weights licence
 is unverified). Opt-in `convert.py --qsum` (act 6) lets the NNA requantize.
@@ -59,7 +59,7 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   `/etc/init.d/S31raptor stop` (a lone `raptorctl rvd stop` is not enough: a supervisor brought rvd back mid-run), `ogx-t31.mips -e mxu2 -T -n 8
   yoloxn.ogx yf400.rgb out`, compare with `ojzdlrun.mips -n 20 [-t] yoloxn-v1_t31.bin yf400.rgb out`, restore with `/etc/init.d/S31raptor start`.
   Gate for every step: `-c` 0 differ (yoloxn, and yolov9-t `full.ogx`), `mx2test` on the board and the host, the heads' md5, `nntest-t31.mips
-  -e mxu2 -G outN inN.rgb model.ogx` on the package golden, `gate.sh` (FULL=1 + YOLOX). ojzdl's per-layer times (`-t`) line up with `ogx -TT`
+  -e mxu2 -G outN inN.rgb model.ogx` on the package golden, `yolov9_gate.sh` (FULL=1 + YOLOX). ojzdl's per-layer times (`-t`) line up with `ogx -TT`
   (same architecture): its stem is 5.7 ms against 33 ms here, and its 1x1 convs take 0.4-1.0 ms where ours take 5-10 ms.
   Budget by op class (docs/ogx-t31.md, measured at 313 ms; now 287 ms after the vector xor pass; ojzdl 102): gap = 1x1 convs 136 ms (OGX 0.7 GMAC/s at
   ic <= 32, 2.5 at ic > 128), depthwise 47 ms, stem 27 ms, add 5 ms. Knockouts: the strip fill was 61 ms (now about 35 ms less), the LUT gather is 36 ms.
@@ -105,7 +105,7 @@ python3 tools/onnx2ogx/fetch_eval.py $D/data          # 1300 COCO val2017 images
 git clone --depth 1 --filter=blob:none --sparse https://github.com/gtxaspec/qemu ~/gitprojects/qemu   # once
 git -C ~/gitprojects/qemu sparse-checkout set hw/misc include/hw/misc
 M=$D/m/yolov9-t-v22-best_320.onnx
-FULL=1 tools/onnx2ogx/gate.sh $M $D/data/cal100 $D/data/ev1200
+FULL=1 tools/onnx2ogx/yolov9_gate.sh $M $D/data/cal100 $D/data/ev1200
 ```
 
 The gate calibrates once, checks every cut (`convert.py --strict`, then C cpu / mxu2-ref / oracle against the
@@ -116,7 +116,7 @@ the camera's own NNA user first (two NNA users wedge the chip), and run `tools/o
 
 ## Conventions and traps
 
-- Run `gate.sh` before every commit.
+- Run `yolov9_gate.sh` before every commit.
 - The oracle's QEMU source is GPL: it stays outside the repo, and `tools/onna/oracle/nnaoracle.*` and built
   binaries are never committed (they are in `.gitignore`).
 - Scripted edits should assert they matched exactly once (an unguarded `str.replace` once hid a sign bug).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
-"""The C head decode (tools/onna/ogxdec.c) on its own, against onnxruntime:
+"""The C head decode (tools/ogx/ogxdec.c) on its own, against onnxruntime:
 
   dec_test.py model.onnx imgdir ogxdec_binary [N]
 
