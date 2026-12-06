@@ -74,6 +74,7 @@ struct mx2dw {
 	int32_t *bfp, *bf, *b0, *tp, *t0;
 	float *flp, *fl0;
 	int kh, kw, oc, ng, np, qsum;
+	float amul;	/* set by the caller before mx2_dw_lut: the fitted stage 2 of the table requant (mx2_fit_requant), 0 = through the LUT */
 };
 int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl);
 /* the same for the act 6 requant (B, T; mx2_dw_lut's `lut` argument is then the post table or NULL) */

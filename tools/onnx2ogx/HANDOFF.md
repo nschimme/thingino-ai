@@ -80,10 +80,13 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   **Clean `-TT` (raptor stopped, 244.4 ms = `-T`), by class:** depthwise 62.4 ms (37 ops; ojzdl 16.5), 1x1 ic 33-64 50.0 (29), ic <= 32 38.6 (15), ic 65-128
   30.9 (18), ic > 128 21.9 (11), stem 23.0, add 7.0, float head convs 5.6, concat 4.7. ojzdl re-timed in the same state: 100.9 min / 102.1 avg. yolov9 `-c` 139/139
   convs 0 differ, heads md5-identical to the pre-stem-fusion binary.
-  **Tried and dropped: depthwise stage 2 on the vector path** (the fitted map in `dw_finish`, the lane permutation folded into the last SHUFV control, the
-  requant constants hoisted out of the pixel loop; exact, `mx2test` 1273 fused-depthwise cases 0 differ on the v3): 245 -> 245 ms. The depthwise time is
-  not its requant; it is the per-pixel / per-tap-pair work (scalar tap pointer setup, one asm statement per pair with 14 instructions for 32 MACs).
-  The next depthwise lever is that loop: several pixels per call with the weights kept in registers across pixels.
+  **B1d: depthwise stage 2 on the vector path** (the fitted map in the fused depthwise finish, the lane permutation folded into the last SHUFV control,
+  the requant constants hoisted out of the pixel loop): **244 -> 226 ms** (raptor stopped; depthwise 63.8 -> 45.1 ms). Exact: `mx2test` fused depthwise
+  1273 cases 0 differ on the v3, `-c` 114/114 and 139/139, heads md5-identical. (An earlier A/B here read "no gain": the T31 binary had not been rebuilt, because
+  a compile error in `mx2test-t31.mips` stopped `make` before it. Check the file times of what you upload.)
+  Depthwise knockouts after that (ms of the 45.1): skipping the finish + store 13.6, skipping `dw_pair` 12.6, fixed tap pointers 4.9, the rest ~14 (zero, loop,
+  per-group bias loads). ojzdl does all 37 depthwise ops in 16.5 ms. Per pixel-group (16 channels x 9 taps) we still spend ~350 ns: the MXU2 latency
+  chains (one pixel feeds one v0-v3 chain) are the suspect; next try 2-4 pixels per asm statement with independent accumulators.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
   fixed `perm` into the last SHUFV control, then B2.
   Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):

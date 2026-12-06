@@ -151,6 +151,23 @@ static int dw_test(int cases)
 			printf("DIFF dw case %d: %dx%d/%d pad %d+%d oc %d on %dx%d ps %d padval %d mode %d\n", n, kh, kw, stride, pad, px, oc, H, W, ps, padval, mode);
 			bad++;
 		}
+		{	/* the fitted stage 2 (vector path, the lane permutation folded into the narrowing): byte-equal to mx2_requant_lut on the same table */
+			static uint8_t flut[NNA_SILU_LUT];
+			struct nna_silu tb;
+			uint8_t *qc0 = malloc((size_t)OH * OW * oc + 32), *qc = (uint8_t *)(((uintptr_t)qc0 + 15) & ~(uintptr_t)15);
+
+			for (int i = 0; i < 32; i++)
+				tb.dy[i] = 1020, tb.y[i] = (int16_t)(1020 * i);
+			nna_silu_lut(&tb, flut);
+			d.amul = mx2_fit_requant(flut, 1020);
+			mx2_requant_lut(S, OH * OW, oc, B, Fl, flut, qa);
+			mx2_dw_lut(&d, stride, pad, px, padval, x, H, W, ps, flut, qc);
+			if (d.amul == 0.0f || memcmp(qa, qc, (size_t)OH * OW * oc)) {
+				printf("DIFF dw fitted case %d: %dx%d/%d pad %d+%d oc %d on %dx%d ps %d padval %d mode %d (amul %g)\n", n, kh, kw, stride, pad, px, oc, H, W, ps, padval, mode, d.amul);
+				bad++;
+			}
+			free(qc0);
+		}
 		{
 			int32_t *Tq = malloc(sizeof(int32_t) * (size_t)oc);
 			uint8_t post[256];

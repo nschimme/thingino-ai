@@ -548,6 +548,7 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 			      !(qsum ? mx2_dw_prepare_qsum(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B, o->T) :
 				       mx2_dw_prepare(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B, o->Fl)) ? 1 : -1;
 	if (o->groups != 1 && fused_q && (flut || qsum) && o->dw_state > 0) {
+		o->dw.amul = !qsum && flut && flut == o->lutc ? o->lutc_amul : 0.0f;
 		mx2_dw_lut(&o->dw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, in, H, W, ps, qsum ? o->post : flut, fused_q);
 		return 1;
 	}

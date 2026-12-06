@@ -783,6 +783,55 @@ static inline void dw_finish(const int32_t *bfp, const float *flp, int32_t *t)
 		SU1Q(0, 0, GP3) SU1Q(1, 16, GP3) SU1Q(2, 32, GP3) SU1Q(3, 48, GP3)
 		: : "r"(b), "r"(f), "r"(o) : "memory");
 }
+
+/* stage 2 constants for dw_finish_fit (v12 = amul, v13 = 0, v14 = 255, v15 = narrowing control 1, v16 = control 2 with the lane permutation folded in) */
+static uint8_t dw_selp[16] __attribute__((aligned(16)));
+
+static inline void dw_begin_fit(float amul)
+{
+	float av[4] __attribute__((aligned(16))) = { amul, amul, amul, amul };
+	register const void *a __asm__("$8") = av;
+	register const void *b __asm__("$9") = rq_sel;
+	register const void *c __asm__("$10") = dw_selp;
+
+	if (!dw_selp[1]) {		/* out[c] = lane inv[c] of the 16 narrowed bytes (lane j is byte 2j or 2(j-8)+1 of the concatenation) */
+		static const int perm[16] = { 0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15 };
+		uint8_t sel[16];
+
+		for (int k = 0; k < 16; k++)
+			sel[perm[k]] = (uint8_t)(k < 8 ? 2 * k : 2 * (k - 8) + 1);
+		memcpy(dw_selp, sel, 16);
+	}
+	__asm__ volatile(LU1Q(12, 0, GP0) LU1Q(15, 0, GP1) LU1Q(16, 0, GP2) LI(13, 0, DF_W) LI(14, 255, DF_W) : : "r"(a), "r"(b), "r"(c), "m"(av), "m"(dw_selp) : "memory");
+}
+
+/* acc v0..v3 + bf -> 16 requantized bytes in channel order, one store to o (16-byte aligned) */
+static inline void dw_finish_fit(const int32_t *bfp, const float *flp, uint8_t *o)
+{
+	register const void *b __asm__("$9") = bfp;
+	register const void *f __asm__("$10") = flp;
+	register void *p __asm__("$11") = o;
+
+	__asm__ volatile(
+		LU1Q(4, 0, GP1) LU1Q(5, 16, GP1) LU1Q(6, 32, GP1) LU1Q(7, 48, GP1)
+		LU1Q(8, 0, GP2) LU1Q(9, 16, GP2) LU1Q(10, 32, GP2) LU1Q(11, 48, GP2)
+		ADD(0, 0, 4, DF_W) ADD(1, 1, 5, DF_W) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
+		V_CVTS(0, 0) V_CVTS(1, 1) V_CVTS(2, 2) V_CVTS(3, 3)
+		V_FMUL(0, 0, 8) V_FMUL(1, 1, 9) V_FMUL(2, 2, 10) V_FMUL(3, 3, 11)
+		V_FMAX(0, 0, 20) V_FMAX(1, 1, 20) V_FMAX(2, 2, 20) V_FMAX(3, 3, 20)
+		V_FMIN(0, 0, 21) V_FMIN(1, 1, 21) V_FMIN(2, 2, 21) V_FMIN(3, 3, 21)
+		V_CVTFS(0, 0) V_CVTFS(1, 1) V_CVTFS(2, 2) V_CVTFS(3, 3)
+		MAXS(0, 0, 22, DF_W) MAXS(1, 1, 22, DF_W) MAXS(2, 2, 22, DF_W) MAXS(3, 3, 22, DF_W)
+		MINS(0, 0, 23, DF_W) MINS(1, 1, 23, DF_W) MINS(2, 2, 23, DF_W) MINS(3, 3, 23, DF_W)
+		V_CVTS(0, 0) V_CVTS(1, 1) V_CVTS(2, 2) V_CVTS(3, 3)
+		V_FMUL(0, 0, 12) V_FMUL(1, 1, 12) V_FMUL(2, 2, 12) V_FMUL(3, 3, 12)
+		V_CVTFS(0, 0) V_CVTFS(1, 1) V_CVTFS(2, 2) V_CVTFS(3, 3)
+		MAXS(0, 0, 13, DF_W) MAXS(1, 1, 13, DF_W) MAXS(2, 2, 13, DF_W) MAXS(3, 3, 13, DF_W)
+		MINS(0, 0, 14, DF_W) MINS(1, 1, 14, DF_W) MINS(2, 2, 14, DF_W) MINS(3, 3, 14, DF_W)
+		SHUFV(4, 1, 0, 15) SHUFV(5, 3, 2, 15) SHUFV(6, 5, 4, 16)
+		SU1Q(6, 0, GP3)
+		: : "r"(b), "r"(f), "r"(p) : "memory");
+}
 #endif
 
 void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padval, const uint8_t *x, int H, int W, int ps, const uint8_t *lut,
@@ -802,6 +851,18 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 
 	(void)np, (void)ng, (void)taps;
 	memset(padb, padval, sizeof(padb));
+#if CONV_HAVE_MXU2
+	int fit = !d->qsum && d->amul != 0.0f && oc % 16 == 0 && ((uintptr_t)q & 15) == 0;
+
+	/* the vector constants live in registers the loops below never touch: loaded once */
+	if (d->qsum)
+		qs_begin();
+	else
+		rq_begin();
+	dw_begin();
+	if (fit)
+		dw_begin_fit(d->amul);
+#endif
 	for (int oy = 0; oy < OH; oy++)
 		for (int ox = 0; ox < OW; ox++) {
 			uint8_t *o = q + ((long)oy * OW + ox) * oc;
@@ -812,11 +873,6 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 
 					tp[ky * kw + kx] = iy < 0 || iy >= H || ix < 0 || ix >= W ? NULL : x + ((long)iy * W + ix) * ps;
 				}
-			if (d->qsum)
-				qs_begin();
-			else
-				rq_begin();
-			dw_begin();
 			for (int g = 0; g < ng; g++) {
 				dw_zero();
 				for (int p = 0; p < np; p++) {
@@ -829,6 +885,8 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 					dw_finish_qs(d->bfp + 16 * g, d->flp + 16 * g, d->tp + 16 * g, t);
 					for (int k = 0; k < 16; k++)
 						o[16 * g + perm[k]] = lut ? lut[t[k]] : (uint8_t)t[k];
+				} else if (fit) {
+					dw_finish_fit(d->bfp + 16 * g, d->flp + 16 * g, o + 16 * g);
 				} else {
 					dw_finish(d->bfp + 16 * g, d->flp + 16 * g, t);
 					for (int k = 0; k < 16; k++)
