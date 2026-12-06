@@ -144,6 +144,15 @@ void mx2_dot4(const int8_t *x, size_t npx, int ci, const int8_t *w, int co, int3
 	DOTPS(8, p, 4, DF_H) DOTPS(9, p, 5, DF_H) DOTPS(10, p, 6, DF_H) DOTPS(11, p, 7, DF_H) \
 	DADDS(12 + 4 * (p), 8, 31, DF_W) DADDS(13 + 4 * (p), 9, 31, DF_W)                 \
 	DADDS(14 + 4 * (p), 10, 31, DF_W) DADDS(15 + 4 * (p), 11, 31, DF_W)
+/* the first chunk of a block writes the accumulators (DOTPS.w with ones = the widened pair sums) instead of adding to 16 zeroed ones */
+#define HB_DOT0(p)                                                                      \
+	DOTPS(8, p, 4, DF_H) DOTPS(9, p, 5, DF_H) DOTPS(10, p, 6, DF_H) DOTPS(11, p, 7, DF_H) \
+	DOTPS(12 + 4 * (p), 8, 31, DF_W) DOTPS(13 + 4 * (p), 9, 31, DF_W)                 \
+	DOTPS(14 + 4 * (p), 10, 31, DF_W) DOTPS(15 + 4 * (p), 11, 31, DF_W)
+#define HB_CHUNK0(k)                                                                    \
+	LU1Q(0, (k) * 16, GP0) LU1Q(1, (k) * 16, GP1) LU1Q(2, (k) * 16, GP2) LU1Q(3, (k) * 16, GP3) \
+	LU1Q(4, (k) * 16, GP4) LU1Q(5, (k) * 16, GP5) LU1Q(6, (k) * 16, GP6) LU1Q(7, (k) * 16, GP7) \
+	HB_DOT0(0) HB_DOT0(1) HB_DOT0(2) HB_DOT0(3)
 #define HB_CHUNK(k)                                                                     \
 	LU1Q(0, (k) * 16, GP0) LU1Q(1, (k) * 16, GP1) LU1Q(2, (k) * 16, GP2) LU1Q(3, (k) * 16, GP3) \
 	LU1Q(4, (k) * 16, GP4) LU1Q(5, (k) * 16, GP5) LU1Q(6, (k) * 16, GP6) LU1Q(7, (k) * 16, GP7) \
@@ -184,11 +193,9 @@ void mx2_dot4x4(const int8_t *x, size_t npx, int ci, const int8_t *w, int co, in
 			register const int8_t *w1 __asm__("$13") = w0 + ci;
 			register const int8_t *w2 __asm__("$14") = w1 + ci;
 			register const int8_t *w3 __asm__("$15") = w2 + ci;
-			__asm__ volatile(LI(12, 0, DF_W) LI(13, 0, DF_W) LI(14, 0, DF_W) LI(15, 0, DF_W)
-			                 LI(16, 0, DF_W) LI(17, 0, DF_W) LI(18, 0, DF_W) LI(19, 0, DF_W)
-			                 LI(20, 0, DF_W) LI(21, 0, DF_W) LI(22, 0, DF_W) LI(23, 0, DF_W)
-			                 LI(24, 0, DF_W) LI(25, 0, DF_W) LI(26, 0, DF_W) LI(27, 0, DF_W) ::: "memory");
-			for (k = 0; k + 4 <= nc; k += 4) {
+			__asm__ volatile(HB_CHUNK0(0) : : HB_IN : "memory");
+			x0 += 16, x1 += 16, x2 += 16, x3 += 16, w0 += 16, w1 += 16, w2 += 16, w3 += 16;
+			for (k = 1; k + 4 <= nc; k += 4) {
 				__asm__ volatile(HB_CHUNK(0) HB_CHUNK(1) HB_CHUNK(2) HB_CHUNK(3) : : HB_IN : "memory");
 				x0 += 64, x1 += 64, x2 += 64, x3 += 64, w0 += 64, w1 += 64, w2 += 64, w3 += 64;
 			}
