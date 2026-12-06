@@ -1,6 +1,6 @@
 # OGX and audio models: scoping (M2), from the real ONNX files
 
-Measured with `tools/onnx2nna/inventory.py` on GTCRN (`Xiaobin-Rong/gtcrn`, `stream/onnx_models/gtcrn_simple.onnx`
+Measured with `tools/onnx2ogx/inventory.py` on GTCRN (`Xiaobin-Rong/gtcrn`, `stream/onnx_models/gtcrn_simple.onnx`
 and `gtcrn.onnx`) and Silero VAD 16 kHz (`snakers4/silero-vad`, `silero_vad_16k_op15.onnx`). Nothing here is
 implemented; this fixes what the format and executor must carry so the audio models are not precluded.
 

@@ -87,13 +87,13 @@ def build(a):
     m_onnx = onnx.load(src)
     opset = max(o.version for o in m_onnx.opset_import if o.domain in ('', 'ai.onnx'))
     files = cal_files(a.cal)
-    cj = dict(tool=dict(name='thingino-ai tools/onnx2nna convert.py', **git_state()), versions=versions(),
+    cj = dict(tool=dict(name='thingino-ai tools/onnx2ogx convert.py', **git_state()), versions=versions(),
               onnx_sha256=sha(src), parameters=p, scales_sha256=scales_sha,
               command=['convert.py', 'source/model.onnx', 'targets/ogx/model.ogx', '--cal', '<CALDIR>', '--scales', '<TMP>',
                        '--kmax', str(p['kmax']), '--zp', p['zp'], '--act', p['act']],
               calibration=dict(count=len(files), list_sha256=hashlib.sha256('\n'.join(f'{f} {sha(os.path.join(a.cal, f))}' for f in files).encode()).hexdigest(),
                                files={f: sha(os.path.join(a.cal, f)) for f in files},
-                               recipe='tools/onnx2nna/fetch_eval.py (COCO val2017, seeded) -> cal100'),
+                               recipe='tools/onnx2ogx/fetch_eval.py (COCO val2017, seeded) -> cal100'),
               target_sha256=sha(blob))
     json.dump(cj, open(os.path.join(out, 'source/convert.json'), 'w'), indent=1, sort_keys=True)
     open(os.path.join(out, 'source/convert.json'), 'a').write('\n')

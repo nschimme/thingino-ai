@@ -24,5 +24,5 @@ nn_free(h);
 **One backend per process**, chosen by `nn_engine_open` (changing it, or opening after a model is loaded, is refused): the proposals wrap several backends behind the API, which this does not do; per-model backends are a design choice for the user.
 
 Not in this version: more than one input tensor (refused at load), audio-specific front-ends, state tensors (M2, paused), an `nn_describe()` for conformance
-across backends (the golden vectors and `ogx_cmp.py` do that today). The ONNX -> package side is `tools/onnx2nna/convert.py` (determinism and named op
+across backends (the golden vectors and `ogx_cmp.py` do that today). The ONNX -> package side is `tools/onnx2ogx/convert.py` (determinism and named op
 refusal are in `gate.sh`); the package layout is item 4.

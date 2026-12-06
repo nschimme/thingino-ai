@@ -1,4 +1,4 @@
-# OGX (onnx2nna): state and next steps
+# OGX (onnx2ogx): state and next steps
 
 OGX runs a general ONNX model on the Ingenic T41 NNA (and on the T31 MXU2 and a scalar C fallback)
 without going through the closed `magik` toolchain: `convert.py` turns an ONNX model into an `.ogx`
@@ -92,7 +92,7 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
 - **Soak:** OGX inside the real camera process tree under sustained ISP load at night (IR), and more than
   one model at once, are untested. The 60-minute run beside a live stream is reported in PR #105.
 - **Packaging:** the code is a prototype and needs a reorganisation before it can leave this branch. If it
-  moves to its own repository, use a history-preserving split of `tools/onna` and `tools/onnx2nna`, not a copy.
+  moves to its own repository, use a history-preserving split of `tools/onna` and `tools/onnx2ogx`, not a copy.
 
 ## Reproduce
 
@@ -101,11 +101,11 @@ D=$HOME/ogxwork; mkdir -p $D && cd <repo>
 pip install --target $D/pylib onnx onnxruntime pillow numpy     # `python3 -I` ignores PYTHONPATH
 export PYTHONPATH=$D/pylib
 gh release download v2.2 -R dbro/frigate-detector-edgetpu-yolo9 -p yolov9-t-v22-best_320.onnx -D $D/m
-python3 tools/onnx2nna/fetch_eval.py $D/data          # 1300 COCO val2017 images -> cal100 + ev1200 (not committed)
+python3 tools/onnx2ogx/fetch_eval.py $D/data          # 1300 COCO val2017 images -> cal100 + ev1200 (not committed)
 git clone --depth 1 --filter=blob:none --sparse https://github.com/gtxaspec/qemu ~/gitprojects/qemu   # once
 git -C ~/gitprojects/qemu sparse-checkout set hw/misc include/hw/misc
 M=$D/m/yolov9-t-v22-best_320.onnx
-FULL=1 tools/onnx2nna/gate.sh $M $D/data/cal100 $D/data/ev1200
+FULL=1 tools/onnx2ogx/gate.sh $M $D/data/cal100 $D/data/ev1200
 ```
 
 The gate calibrates once, checks every cut (`convert.py --strict`, then C cpu / mxu2-ref / oracle against the

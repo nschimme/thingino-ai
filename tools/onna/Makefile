@@ -81,7 +81,7 @@ clean:
 
 .PHONY: all mips check check-mips check-vrq check-vadd clean
 
-# ogxdec: the YOLOv9 DFL head decode + NMS for ogx models (tools/onnx2nna/dec_test.py tests it)
+# ogxdec: the YOLOv9 DFL head decode + NMS for ogx models (tools/onnx2ogx/dec_test.py tests it)
 ogxdec: ogxdec_main.c ogxdec.c ogxdec.h
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec_main.c ogxdec.c -lm
 

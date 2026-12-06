@@ -1,7 +1,7 @@
 # OGX: the general model format of the T41 runtime (version 1)
 
-Written by `tools/onnx2nna/` from ONNX, read by `tools/onna/ogx.c` (executor) and
-`tools/onnx2nna/ogx.py` (NumPy executor = golden). Not venus `.bin`. Little-endian throughout; every
+Written by `tools/onnx2ogx/` from ONNX, read by `tools/onna/ogx.c` (executor) and
+`tools/onnx2ogx/ogx.py` (NumPy executor = golden). Not venus `.bin`. Little-endian throughout; every
 blob starts 64-byte aligned (MXU3 needs aligned `q`).
 
 ```
@@ -67,7 +67,7 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
   and for act 3 the raw `int16[64]` SiLU table (`nna_silu_load` order). S is the NNA's sum of
   `int8 w * uint8 code` over RAW codes (no zero point subtracted), so
   `B[c] = rint((bias[c] - zmin) / s_acc[c]) - zp_in * sum(w[c])`, `Fl[c] = s_acc[c] / dz`,
-  `s_acc = s_in * s_w[c]`, and `dz = (zmax - zmin) / 32767` (`tools/onnx2nna/silu_table.py`).
+  `s_acc = s_in * s_w[c]`, and `dz = (zmax - zmin) / 32767` (`tools/onnx2ogx/silu_table.py`).
 - **padval** is the input tensor's zero point (padding contributes real 0): 0 for the image stem,
   128 for every later activation.
 - **No `rec` ids in the file.** nnaeng's weight cache is a static global keyed by `nna_node.rec`
@@ -83,7 +83,7 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
 
 ## Converter op coverage vs the #2367 initial set (2026-12-04)
 `convert.py` refuses anything else before calibrating: exit status 1, `unsupported op <Op> (node '<name>')` for the first one in graph order that the
-requested outputs need. Every row below is exercised by `tools/onnx2nna/synth_test.py` (synthetic graphs, in `gate.sh`) or by yolov9-t / yoloxn.
+requested outputs need. Every row below is exercised by `tools/onnx2ogx/synth_test.py` (synthetic graphs, in `gate.sh`) or by yolov9-t / yoloxn.
 
 | #2367 op | Status |
 |---|---|

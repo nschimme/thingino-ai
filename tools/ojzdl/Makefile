@@ -48,6 +48,6 @@ clean:
 
 .PHONY: all mips t41 clean
 
-# nv12cvt: NV12 -> RGB through ojzdl_resize_nv12, for onnx2nna/prep_cmp.py (host)
+# nv12cvt: NV12 -> RGB through ojzdl_resize_nv12, for onnx2ogx/prep_cmp.py (host)
 nv12cvt: nv12cvt.c ojzdl_resize.c $(HDRS)
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ nv12cvt.c ojzdl_resize.c -lm

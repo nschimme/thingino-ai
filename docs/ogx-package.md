@@ -1,6 +1,6 @@
 # OGX model package (the layout of thingino-firmware#2367, a proposal; nothing here is decided upstream)
 
-`tools/onnx2nna/mkpackage.py build|verify`. Reference package: **yoloxn-v1** (the open 4-class detector), built from the release's float ONNX; output under
+`tools/onnx2ogx/mkpackage.py build|verify`. Reference package: **yoloxn-v1** (the open 4-class detector), built from the release's float ONNX; output under
 `~/ogxwork/pkg/yoloxn-v1/` (not committed: weights are a release artefact, the recipe is what is versioned).
 
 ```

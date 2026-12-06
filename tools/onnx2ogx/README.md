@@ -1,11 +1,11 @@
-# onnx2nna: ONNX -> general T41 runtime (M0 notes)
+# onnx2ogx: ONNX -> general T41 runtime (M0 notes)
 
 > **Status: read from "Go/no-go" and "Whole yolov9-t, image to detections" at the bottom, and
 > `HANDOFF.md`.** The sections above them are the history of how we got there (M0 notes, the first
 > slice, the first blocks); their "Not yet" lists, the SiLU-table paragraph and any exact-SiLU
 > simulator numbers are superseded.
 
-Plan: ONNX -> `onnx2nna` -> own model format -> new executor beside `tools/onna/onnaq.c`, reusing
+Plan: ONNX -> `onnx2ogx` -> own model format -> new executor beside `tools/onna/onnaq.c`, reusing
 `nnaeng.c`, `nnacpu.c` and the `-e cpu|oracle|nna` backends. Not venus `.bin`.
 
 | File | What |
