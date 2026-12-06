@@ -65,6 +65,7 @@ struct oop {
 	struct nna_node nd;
 	int lutc_ok;
 	uint8_t *lutc;		/* mxu2 engine: this conv's SiLU table as a 32 KB LUT (same values as nna_requant_silu), made on first use */
+	int lutc_own;		/* lutc is this op's to free; else it is shared with the earlier op with the same table (one LUT per distinct table) */
 	int addlut_ok;
 	uint8_t *addlut;	/* mxu2 engine: an Add's 64 KB table (nna_add_lut), made on first use */
 	struct mx2conv mx;	/* conv_mxu2: prepared weights (made on first use) */
@@ -220,7 +221,7 @@ void ogx_free(struct ogx *m)
 	free(m->S), free(m->lut), free(m->cols);
 	free(m->mx_scratch);
 	for (int i = 0; m->op && i < m->no; i++)
-		free(m->op[i].w2), free(m->op[i].bt), free(m->op[i].lutc), free(m->op[i].addlut), mx2_free(&m->op[i].mx), mx2_dw_free(&m->op[i].dw);
+		free(m->op[i].w2), free(m->op[i].bt), m->op[i].lutc_own ? free(m->op[i].lutc) : (void)0, free(m->op[i].addlut), mx2_free(&m->op[i].mx), mx2_dw_free(&m->op[i].dw);
 #ifdef ONNA_MXU3
 	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
@@ -498,13 +499,19 @@ const uint8_t *ogx_tensor(const struct ogx *m, int t) { return m->t[t].data; }
 static int g_mxu2;
 
 /* the mxu2 engine's tables, built at load so the first frame does not pay for them (no effect on any byte) */
-static int mx_silu_tables(struct oop *o)
+static int mx_silu_tables(struct ogx *m, struct oop *o)
 {
 	if (o->lutc_ok)
 		return 0;
-	if (!o->lutc && !(o->lutc = malloc(NNA_SILU_LUT)))
+	/* yoloxn: 111 SiLU-act convs, 13 distinct tables: an identical table shares the LUT of the first op that built it */
+	for (struct oop *p = m->op; p < o; p++)
+		if (p->type == T_CONV && p->act == A_SILU && p->lutc_ok && !memcmp(&p->tb, &o->tb, sizeof o->tb)) {
+			o->lutc = p->lutc, o->lutc_ok = 1;
+			return 0;
+		}
+	if (!(o->lutc = malloc(NNA_SILU_LUT)))
 		return -1;
-	nna_silu_lut(&o->tb, o->lutc), o->lutc_ok = 1;
+	nna_silu_lut(&o->tb, o->lutc), o->lutc_ok = 1, o->lutc_own = 1;
 	return 0;
 }
 
@@ -516,7 +523,7 @@ static void mx_eager(struct ogx *m)
 		struct oop *o = &m->op[i];
 
 		if (o->type == T_CONV && o->act == A_SILU)
-			mx_silu_tables(o);
+			mx_silu_tables(m, o);
 		if (o->type == T_CONV && o->groups == 1 && !o->mx_state)
 			o->mx_state = mx2_prepare(&o->mx, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, (int)o->ic) ? -1 : 1;
 		else if (o->type == T_ADD && o->attr[3] > 0 && !o->addlut && (o->addlut = malloc(65536)))
@@ -782,7 +789,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	if (!be && g_mxu2 && !o->im2col && !getenv("OGX_NOFUSE")) {	/* conv + table requant in one strip loop */
 		if (o->act == A_SILU_LUT)
 			flut = o->lut;
-		else if (o->act == A_SILU && !mx_silu_tables(o))
+		else if (o->act == A_SILU && !mx_silu_tables(m, o))
 			flut = o->lutc;
 		else if (o->act == A_QSUM) {	/* the integer requant on the vector path, when 4 S + B provably fits 32 bits */
 			if (!o->qs_state)
@@ -873,7 +880,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
 	else if (o->act == A_SILU_LUT)
 		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
-	else if (o->act == A_SILU && g_mxu2 && !mx_silu_tables(o)) {
+	else if (o->act == A_SILU && g_mxu2 && !mx_silu_tables(m, o)) {
 		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, y->data);
 	} else if (o->act == A_SILU)
 		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
