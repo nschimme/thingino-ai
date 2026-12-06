@@ -56,3 +56,10 @@ tools/ogx/ogx-t31.mips
 tools/ogx/nntest-t31.mips
 tools/ogx/pipeline-t31.mips
 tools/ojzdl/ojzdlrun.mips
+tools/onna/test_cpu
+tools/onna/test_cpu.mips
+tools/onna/vrqtest.mips
+tools/onna/vaddtest.mips
+tools/onna/mxu3test.mips
+tools/onna/vrqbench.mips
+tools/onna/rqbench.mips
