@@ -104,6 +104,9 @@ static void dot(const int8_t *x, int npx, int kp, const int8_t *w, int co, int32
 
 /* one pixel's requant through the LUT: q[c] = lut[clamp(rint(f32(s[c] + B[c]) * Fl[c])) + 1]; s may carry the conv fold */
 static inline void rq_begin(void);
+static inline void rq_begin_fit(float amul);
+static inline int rq_fit_ok(const struct mx2rq *rq, const uint8_t *q, int noc);
+static inline void rq_rowv(const int32_t *s, const int32_t *bf, const float *Fl, uint8_t *o, int noc);
 static inline void rq_row(const int32_t *s, const int32_t *bf, const float *Fl, const uint8_t *lut, uint8_t *o, int noc);
 static inline void qs_begin(void);
 static inline void qs_row(const int32_t *s, const int32_t *bf4, const float *rcp, const int32_t *T, const uint8_t *post, uint8_t *o, int noc);
@@ -193,6 +196,12 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 				continue;
 			}
 			rq_begin();
+			if (rq_fit_ok(rq, q, oc)) {		/* the fitted stage 2: no t through the stack, no gather, one 16-byte store */
+				rq_begin_fit(rq->amul);
+				for (int j = 0; j < n; j++)
+					rq_rowv(acc + (long)j * co, bf, rq->Fl, q + (p0 + j) * oc, oc);
+				continue;
+			}
 			for (int j = 0; j < n; j++)
 				rq_row(acc + (long)j * co, bf, rq->Fl, rq->lut, q + (p0 + j) * oc, oc);
 			continue;
@@ -266,6 +275,38 @@ static inline int clampt(int t)
 	return t < 0 ? -1 : t > 32767 ? 32767 : t;
 }
 
+static int fit_ok(const uint8_t *lut, float a)
+{
+	for (int t = 32767; t >= -1; t--) {	/* from the top: a wrong slope shows there first */
+		int u = rint_nearest((float)t * a);
+
+		u = u < 0 ? 0 : u > 255 ? 255 : u;
+		if (u != lut[t + 1])
+			return 0;
+	}
+	return 1;
+}
+
+float mx2_fit_requant(const uint8_t *lut, int dy)
+{
+	float a0 = (float)dy / 131072.0f;
+
+	if (dy <= 0)
+		return 0.0f;
+	if (fit_ok(lut, a0))
+		return a0;
+	for (int dir = -1; dir <= 1; dir += 2) {
+		float a = a0;
+
+		for (int k = 0; k < 48; k++) {
+			a = nextafterf(a, dir < 0 ? 0.0f : 1.0f);
+			if (fit_ok(lut, a))
+				return a;
+		}
+	}
+	return 0.0f;
+}
+
 #if CONV_HAVE_MXU2
 /* MXU2 vector float (QEMU mxu2.decode, 3RFP / 2RFP): FMUL / FMAX / FMIN .w and VCVTS (int -> f32) / VCVTFS (f32 -> int, MCSR
  * rounding = nearest even); the same operations, in the same order, as the scalar path, so the bytes are the same */
@@ -331,6 +372,62 @@ static inline void rq_t4(const int32_t *s, const int32_t *bf, const float *Fl, i
 		: : "r"(a), "r"(b), "r"(f), "r"(o) : "memory");
 }
 
+/* stage 2 on the vector path (fitted tables): v24 = amul, v25 = 0, v26 = 255 (int32), v27 / v28 = the SHUFV narrowing controls */
+static const uint8_t rq_sel[2][16] __attribute__((aligned(16))) = {
+	{ 0, 8, 16, 24, 1, 9, 17, 25, 0, 8, 16, 24, 1, 9, 17, 25 },	/* low bytes of the words of t (v0) then s (v1): bytes 0-7 */
+	{ 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 },	/* bytes 0-7 of t (v4) then of s (v5) */
+};
+
+static inline void rq_begin_fit(float amul)
+{
+	float av[4] __attribute__((aligned(16))) = { amul, amul, amul, amul };
+	register const void *a __asm__("$8") = av;
+	register const void *b __asm__("$9") = rq_sel;
+
+	__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(27, 0, GP1) LU1Q(28, 16, GP1) LI(25, 0, DF_W) LI(26, 255, DF_W) : : "r"(a), "r"(b), "m"(av) : "memory");
+}
+
+/* q[0..15] = clamp(rint(f32(t) * amul), 0, 255), t as in rq_t16 (the clamped integer codes stay in registers) */
+static inline void rq_q16(const int32_t *s, const int32_t *bf, const float *Fl, uint8_t *o)
+{
+	register const void *a __asm__("$8") = s;
+	register const void *b __asm__("$9") = bf;
+	register const void *f __asm__("$10") = Fl;
+	register void *p __asm__("$11") = o;
+
+	__asm__ volatile(
+		LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 32, GP0) LU1Q(3, 48, GP0)
+		LU1Q(4, 0, GP1) LU1Q(5, 16, GP1) LU1Q(6, 32, GP1) LU1Q(7, 48, GP1)
+		LU1Q(8, 0, GP2) LU1Q(9, 16, GP2) LU1Q(10, 32, GP2) LU1Q(11, 48, GP2)
+		ADD(0, 0, 4, DF_W) ADD(1, 1, 5, DF_W) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
+		V_CVTS(0, 0) V_CVTS(1, 1) V_CVTS(2, 2) V_CVTS(3, 3)
+		V_FMUL(0, 0, 8) V_FMUL(1, 1, 9) V_FMUL(2, 2, 10) V_FMUL(3, 3, 11)
+		V_FMAX(0, 0, 20) V_FMAX(1, 1, 20) V_FMAX(2, 2, 20) V_FMAX(3, 3, 20)
+		V_FMIN(0, 0, 21) V_FMIN(1, 1, 21) V_FMIN(2, 2, 21) V_FMIN(3, 3, 21)
+		V_CVTFS(0, 0) V_CVTFS(1, 1) V_CVTFS(2, 2) V_CVTFS(3, 3)
+		MAXS(0, 0, 22, DF_W) MAXS(1, 1, 22, DF_W) MAXS(2, 2, 22, DF_W) MAXS(3, 3, 22, DF_W)
+		MINS(0, 0, 23, DF_W) MINS(1, 1, 23, DF_W) MINS(2, 2, 23, DF_W) MINS(3, 3, 23, DF_W)
+		V_CVTS(0, 0) V_CVTS(1, 1) V_CVTS(2, 2) V_CVTS(3, 3)
+		V_FMUL(0, 0, 24) V_FMUL(1, 1, 24) V_FMUL(2, 2, 24) V_FMUL(3, 3, 24)
+		V_CVTFS(0, 0) V_CVTFS(1, 1) V_CVTFS(2, 2) V_CVTFS(3, 3)
+		MAXS(0, 0, 25, DF_W) MAXS(1, 1, 25, DF_W) MAXS(2, 2, 25, DF_W) MAXS(3, 3, 25, DF_W)
+		MINS(0, 0, 26, DF_W) MINS(1, 1, 26, DF_W) MINS(2, 2, 26, DF_W) MINS(3, 3, 26, DF_W)
+		SHUFV(4, 1, 0, 27) SHUFV(5, 3, 2, 27) SHUFV(6, 5, 4, 28)
+		SU1Q(6, 0, GP3)
+		: : "r"(a), "r"(b), "r"(f), "r"(p) : "memory");
+}
+
+static inline int rq_fit_ok(const struct mx2rq *rq, const uint8_t *q, int noc)
+{
+	return rq->amul != 0.0f && noc % 16 == 0 && ((uintptr_t)q & 15) == 0;
+}
+
+static inline void rq_rowv(const int32_t *s, const int32_t *bf, const float *Fl, uint8_t *o, int noc)
+{
+	for (int c = 0; c < noc; c += 16)
+		rq_q16(s + c, bf + c, Fl + c, o + c);
+}
+
 static inline void rq_row(const int32_t *s, const int32_t *bf, const float *Fl, const uint8_t *lut, uint8_t *o, int noc)
 {
 	int32_t t[16] __attribute__((aligned(16)));
@@ -351,6 +448,9 @@ static inline void rq_row(const int32_t *s, const int32_t *bf, const float *Fl, 
 }
 #else
 static inline void rq_begin(void) {}
+static inline void rq_begin_fit(float amul) { (void)amul; }
+static inline int rq_fit_ok(const struct mx2rq *rq, const uint8_t *q, int noc) { (void)rq, (void)q, (void)noc; return 0; }
+static inline void rq_rowv(const int32_t *s, const int32_t *bf, const float *Fl, uint8_t *o, int noc) { (void)s, (void)bf, (void)Fl, (void)o, (void)noc; }
 
 static inline void rq_row(const int32_t *s, const int32_t *bf, const float *Fl, const uint8_t *lut, uint8_t *o, int noc)
 {
@@ -512,6 +612,21 @@ static inline void qs_row(const int32_t *s, const int32_t *bf4, const float *rcp
 void mx2_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, uint8_t *q)
 {
 	rq_begin();
+	for (int p = 0; p < npx; p++)
+		rq_row(S + (long)p * noc, B, Fl, lut, q + (long)p * noc, noc);
+}
+
+void mx2_requant_fit(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, float amul, uint8_t *q)
+{
+	struct mx2rq rq = { B, Fl, lut, 0, NULL, NULL, amul };
+
+	rq_begin();
+	if (rq_fit_ok(&rq, q, noc)) {
+		rq_begin_fit(amul);
+		for (int p = 0; p < npx; p++)
+			rq_rowv(S + (long)p * noc, B, Fl, q + (long)p * noc, noc);
+		return;
+	}
 	for (int p = 0; p < npx; p++)
 		rq_row(S + (long)p * noc, B, Fl, lut, q + (long)p * noc, noc);
 }

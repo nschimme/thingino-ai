@@ -7,6 +7,7 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,6 +183,62 @@ static int dw_test(int cases)
 	return bad;
 }
 
+/* the fitted stage 2 of the table requant (vector path on the MXU2): the slopes of yoloxn's tables that fit (1020 is 99 of its 111 convs), every t in
+ * -1 .. 32767 through mx2_requant_fit with Fl = 1, B = 0 so that t = S; and a table that cannot fit (y[5] off by one), which must stay on the LUT */
+static int fit_test(void)
+{
+	static const int ds[] = { 1020, 809, 877, 154, 735, 1024, 500 };
+	static uint8_t lut[NNA_SILU_LUT];
+	int bad = 0, cases = 0;
+	enum { NPX = 32769, OC = 32 };
+	int32_t *S = malloc(sizeof(int32_t) * NPX * OC), B[OC] = { 0 };
+	uint8_t *q0 = malloc(NPX * OC + 32), *q = (uint8_t *)(((uintptr_t)q0 + 15) & ~(uintptr_t)15);
+	float Fl[OC];
+
+	for (int c = 0; c < OC; c++)
+		Fl[c] = 1.0f;
+	for (int c = 0; c < NPX * OC; c++)
+		S[c] = c / OC - 1;
+	for (size_t k = 0; k < sizeof ds / sizeof *ds; k++)
+		for (int pert = 0; pert < 2; pert++) {
+			struct nna_silu tb;
+			float a;
+
+			for (int i = 0; i < 32; i++)
+				tb.dy[i] = (int16_t)ds[k], tb.y[i] = (int16_t)(ds[k] * i);
+			if (pert)
+				tb.y[5]++;
+			nna_silu_lut(&tb, lut);
+			a = mx2_fit_requant(lut, ds[k]);
+			for (int noc = 16; noc <= OC; noc += 16)
+				for (int off = 0; off < 2; off++) {	/* off 1: q unaligned, must fall back to the LUT */
+					uint8_t *qq = q + off;
+					long nd = 0;
+
+					memset(q, 0xaa, NPX * OC + 16);
+					for (int p = 0; p < NPX; p++)	/* rows of noc: S holds t = p - 1 in every channel */
+						mx2_requant_fit(S + (long)p * OC, 1, noc, B, Fl, lut, a, qq + (long)p * noc);
+					for (int p = 0; p < NPX; p++)
+						for (int c = 0; c < noc; c++)
+							nd += qq[(long)p * noc + c] != lut[p];
+					if (nd) {
+						printf("DIFF fit d %d pert %d noc %d off %d (amul %.9g): %ld bytes\n", ds[k], pert, noc, off, a, nd);
+						bad++;
+					}
+					cases++;
+				}
+			if (pert && a != 0.0f) {
+				printf("fit accepted a table it does not match (d %d)\n", ds[k]);
+				bad++;
+			}
+			if (!pert && a == 0.0f && ds[k] != 735 && ds[k] != 500 && ds[k] != 1024)
+				printf("note: d %d did not fit\n", ds[k]);
+		}
+	free(S), free(q0);
+	printf("mx2test: fitted stage 2 %d cases, %d differ\n", cases, bad);
+	return bad;
+}
+
 int main(int argc, char **argv)
 {
 	int cases = argc > 1 ? atoi(argv[1]) : 300, bad = 0, done = 0;
@@ -254,7 +311,7 @@ int main(int argc, char **argv)
 				lut[i] = (uint8_t)rnd();
 			for (int o = 0; o < oc; o++)
 				Bq[o] = (int32_t)(rnd() % 20000) - 10000, Fq[o] = (float)(1 + rnd() % 1000) / 1000.0f * mag;
-			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL };
+			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL, 0.0f };
 
 			mx2_requant_lut(S, OH * OW, oc, Bq, Fq, lut, qa);
 			mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
@@ -276,7 +333,7 @@ int main(int argc, char **argv)
 				Tq[o] = 1 + (int32_t)(rnd() % (1u << sh)), Bq[o] = (int32_t)(rnd() % 2000000) - 1000000;
 			}
 			if (mx2_qsum_safe(w, kh * kw, oc, ic, Bq, Tq)) {
-				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL };
+				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL, 0.0f };
 
 				nna_requant_qsum_ref(S, OH * OW, oc, Bq, Tq, rq.post, qa);
 				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
@@ -293,6 +350,7 @@ int main(int argc, char **argv)
 	bad += dw_test(cases);
 	bad += rq_test(cases);
 	bad += qsum_test(cases);
+	bad += fit_test();
 	printf("mx2test: %d cases, %d differ%s\n", done, bad, CONV_HAVE_MXU2 ? " (MXU2 kernel)" : " (portable)");
 	return bad != 0;
 }

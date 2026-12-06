@@ -65,6 +65,7 @@ struct oop {
 	struct nna_node nd;
 	int lutc_ok;
 	uint8_t *lutc;		/* mxu2 engine: this conv's SiLU table as a 32 KB LUT (same values as nna_requant_silu), made on first use */
+	float lutc_amul;	/* mx2_fit_requant of lutc: the vector stage 2 (0: none fits, use the LUT) */
 	int lutc_own;		/* lutc is this op's to free; else it is shared with the earlier op with the same table (one LUT per distinct table) */
 	int addlut_ok;
 	uint8_t *addlut;	/* mxu2 engine: an Add's 64 KB table (nna_add_lut), made on first use */
@@ -506,12 +507,16 @@ static int mx_silu_tables(struct ogx *m, struct oop *o)
 	/* yoloxn: 111 SiLU-act convs, 13 distinct tables: an identical table shares the LUT of the first op that built it */
 	for (struct oop *p = m->op; p < o; p++)
 		if (p->type == T_CONV && p->act == A_SILU && p->lutc_ok && !memcmp(&p->tb, &o->tb, sizeof o->tb)) {
-			o->lutc = p->lutc, o->lutc_ok = 1;
+			o->lutc = p->lutc, o->lutc_amul = p->lutc_amul, o->lutc_ok = 1;
 			return 0;
 		}
 	if (!(o->lutc = malloc(NNA_SILU_LUT)))
 		return -1;
 	nna_silu_lut(&o->tb, o->lutc), o->lutc_ok = 1, o->lutc_own = 1;
+	for (int i = 1; i < 32; i++)	/* only a table of one slope (yoloxn ReLU / linear: 102 of 111 convs) can fit */
+		if (o->tb.dy[i] != o->tb.dy[0])
+			return 0;
+	o->lutc_amul = mx2_fit_requant(o->lutc, o->tb.dy[0]);
 	return 0;
 }
 
@@ -564,7 +569,7 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 		m->mx_scratch = p, m->mx_bytes = need;
 	}
 	if (fused_q) {		/* the table requant fused into the strip loop: no S through memory */
-		struct mx2rq rq = { o->B, o->Fl, flut, qsum, o->T, o->post };
+		struct mx2rq rq = { o->B, o->Fl, flut, qsum, o->T, o->post, flut && flut == o->lutc ? o->lutc_amul : 0.0f };
 
 		mx2_conv_lut(&o->mx, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, (int)o->ic, in, H,
 			     W, ps, &rq, fused_q, m->mx_scratch);
