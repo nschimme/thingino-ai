@@ -68,6 +68,8 @@ struct oop {
 	int addlut_ok;
 	uint8_t *addlut;	/* mxu2 engine: an Add's 64 KB table (nna_add_lut), made on first use */
 	struct mx2conv mx;	/* conv_mxu2: prepared weights (made on first use) */
+	struct mx2dw dw;	/* the fused depthwise conv + table requant (made on first use) */
+	int dw_state;		/* 0 not tried, 1 ready, -1 not possible */
 	int mx_state;		/* 0 not tried, 1 ready, -1 this conv stays on conv_cpu */
 	int8_t *w2;		/* im2col weights (oc x kh*kw*ic) when the engine runs this conv as a 1x1 over im2col pixels */
 	int has_rec;		/* holds an nnaeng W-cache record (nd.wq may be NULL after drop_op) */
@@ -217,7 +219,7 @@ void ogx_free(struct ogx *m)
 	free(m->S), free(m->lut), free(m->cols);
 	free(m->mx_scratch);
 	for (int i = 0; m->op && i < m->no; i++)
-		free(m->op[i].w2), free(m->op[i].bt), free(m->op[i].lutc), free(m->op[i].addlut), mx2_free(&m->op[i].mx);
+		free(m->op[i].w2), free(m->op[i].bt), free(m->op[i].lutc), free(m->op[i].addlut), mx2_free(&m->op[i].mx), mx2_dw_free(&m->op[i].dw);
 #ifdef ONNA_MXU3
 	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
@@ -528,6 +530,13 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 {
 	if (!g_mxu2)
 		return -1;
+	if (o->groups != 1 && fused_q && flut && !o->dw_state)
+		o->dw_state = o->groups == o->oc && o->ic == 1 && !mx2_dw_prepare(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B,
+										  o->Fl) ? 1 : -1;
+	if (o->groups != 1 && fused_q && flut && o->dw_state > 0) {
+		mx2_dw_lut(&o->dw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, in, H, W, ps, flut, fused_q);
+		return 1;
+	}
 	if (o->groups != 1) {
 		mx2_dw((const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, in, H, W, ps, m->S);
 		return 0;
@@ -767,7 +776,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	const uint8_t *flut = NULL;
 	uint8_t *fq = NULL;
 
-	if (!be && g_mxu2 && !o->im2col && o->groups == 1 && !getenv("OGX_NOFUSE")) {	/* conv + table requant in one strip loop */
+	if (!be && g_mxu2 && !o->im2col && !getenv("OGX_NOFUSE")) {	/* conv + table requant in one strip loop */
 		if (o->act == A_SILU_LUT)
 			flut = o->lut;
 		else if (o->act == A_SILU && !mx_silu_tables(o))

@@ -51,6 +51,19 @@ struct mx2rq {
 	const uint8_t *lut;
 };
 
+/* depthwise conv + table requant, fused (oc % 16 == 0, no -128 weight): w = [ky][kx][oc]. The prepared data owns copies of w, B, Fl. */
+struct mx2dw {
+	int8_t *w, *wi;
+	int32_t *bfp, *bf, *b0;
+	float *flp, *fl0;
+	int kh, kw, oc, ng, np;
+};
+int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl);
+void mx2_dw_free(struct mx2dw *d);
+/* q [OH x OW x oc] = the table requant of the depthwise sums, byte-equal to mx2_dw + mx2_requant_lut */
+void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padval, const uint8_t *x, int H, int W, int ps, const uint8_t *lut,
+		uint8_t *q);
+
 /* x: HWC u8 codes (ps bytes per pixel, ps >= ic), H x W; S: OH x OW x oc int32. scratch is
  * mx2_scratch_bytes(...) bytes, any alignment. */
 size_t mx2_scratch_bytes(const struct mx2conv *c, int oc);

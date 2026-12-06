@@ -102,6 +102,61 @@ static int qsum_test(int cases)
 	return bad;
 }
 
+/* the fused depthwise conv + requant against mx2_dw + mx2_requant_lut: kernels 1..5, strides, pads (asymmetric too), extreme data */
+static int dw_test(int cases)
+{
+	static uint8_t lut[NNA_SILU_LUT];
+	int bad = 0, done = 0;
+
+	for (int n = 0; n < cases; n++) {
+		static const int ks[] = { 1, 3, 3, 3, 5, 7 }, ocs[] = { 16, 16, 32, 48, 64, 128 };
+		int kh = ks[rnd() % 6], kw = rnd() % 4 ? kh : ks[rnd() % 6], oc = ocs[rnd() % 6], stride = 1 + rnd() % 2;
+		int pad = kh > 1 ? (int)(rnd() % 3) : 0, px = kh > 1 && rnd() % 3 == 0 ? 1 : 0;
+		int H = 1 + rnd() % 14, W = 1 + rnd() % 14, ps = oc + (rnd() % 4 == 0 ? 16 : 0), padval = rnd() % 4 ? (int)(rnd() % 256) : (rnd() & 1 ? 0 : 255);
+		int mode = rnd() % 4;
+
+		if (kw != kh && pad >= kw)
+			pad = 0;
+		if (H + 2 * pad + px < kh || W + 2 * pad + px < kw)
+			continue;
+		int OH = (H + 2 * pad + px - kh) / stride + 1, OW = (W + 2 * pad + px - kw) / stride + 1;
+		int8_t *w = malloc((size_t)kh * kw * oc);
+		uint8_t *x = malloc((size_t)H * W * ps), *qa = malloc((size_t)OH * OW * oc), *qb = malloc((size_t)OH * OW * oc);
+		int32_t *S = malloc(sizeof(int32_t) * (size_t)OH * OW * oc), *B = malloc(sizeof(int32_t) * (size_t)oc);
+		float *Fl = malloc(sizeof(float) * (size_t)oc), mag = rnd() % 3 == 0 ? 0.002f : rnd() % 2 ? 0.02f : 0.3f;
+
+		for (long i = 0; i < (long)kh * kw * oc; i++)
+			w[i] = mode == 0 ? (int8_t)((int)(rnd() % 255) - 127) : mode == 1 ? (rnd() & 1 ? 127 : -127) : mode == 2 ? 127 : -127;
+		for (long i = 0; i < (long)H * W * ps; i++)
+			x[i] = mode == 0 ? (uint8_t)rnd() : mode == 1 ? (rnd() & 1 ? 255 : 0) : mode == 2 ? 0 : 255;
+		if (mode == 2)
+			padval = 0;
+		if (mode == 3)
+			padval = 255;
+		for (int i = 0; i < NNA_SILU_LUT; i++)
+			lut[i] = (uint8_t)rnd();
+		for (int o = 0; o < oc; o++)
+			B[o] = (int32_t)(rnd() % 20000) - 10000, Fl[o] = (float)(1 + rnd() % 1000) / 1000.0f * mag;
+		mx2_dw(w, kh, kw, stride, pad, px, padval, oc, x, H, W, ps, S);
+		mx2_requant_lut(S, OH * OW, oc, B, Fl, lut, qa);
+		struct mx2dw d;
+
+		if (mx2_dw_prepare(&d, w, kh, kw, oc, B, Fl)) {
+			printf("dw prepare failed\n");
+			return 1;
+		}
+		mx2_dw_lut(&d, stride, pad, px, padval, x, H, W, ps, lut, qb);
+		if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
+			printf("DIFF dw case %d: %dx%d/%d pad %d+%d oc %d on %dx%d ps %d padval %d mode %d\n", n, kh, kw, stride, pad, px, oc, H, W, ps, padval, mode);
+			bad++;
+		}
+		done++;
+		mx2_dw_free(&d), free(w), free(x), free(qa), free(qb), free(S), free(B), free(Fl);
+	}
+	printf("mx2test: fused depthwise %d cases, %d differ\n", done, bad);
+	return bad;
+}
+
 int main(int argc, char **argv)
 {
 	int cases = argc > 1 ? atoi(argv[1]) : 300, bad = 0, done = 0;
@@ -187,6 +242,7 @@ int main(int argc, char **argv)
 		done++;
 		mx2_free(&c), free(sc), free(w), free(x), free(S), free(R);
 	}
+	bad += dw_test(cases);
 	bad += rq_test(cases);
 	bad += qsum_test(cases);
 	printf("mx2test: %d cases, %d differ%s\n", done, bad, CONV_HAVE_MXU2 ? " (MXU2 kernel)" : " (portable)");

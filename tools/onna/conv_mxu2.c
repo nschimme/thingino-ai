@@ -333,3 +333,181 @@ void mx2_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const
 	for (int p = 0; p < npx; p++)
 		rq_row(S + (long)p * noc, B, Fl, lut, q + (long)p * noc, noc);
 }
+
+/* ------------------------------------------------------------------------------------------------
+ * depthwise conv + table requant, fused. 16 channels at a time: two taps interleave per byte pair
+ * (SHUFV), DOTPS.h sums each pair into an int16 (|pair| <= 2 * 127 * 128), DADDS.w widens and
+ * accumulates into int32 (even / odd channels apart), so the sums are exact; then the same vector
+ * requant as above. x is held as x ^ 0x80; the fold 128 * sum(w) goes into the bias.
+ * ---------------------------------------------------------------------------------------------- */
+int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl)
+{
+	static const int perm[16] = { 0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15 };
+	int taps = kh * kw, np = (taps + 1) / 2, ng = oc / 16;
+
+	memset(d, 0, sizeof(*d));
+	if (oc % 16 || oc < 16 || taps < 1)
+		return -1;
+	d->w = malloc((size_t)taps * (size_t)oc);
+	d->wi = malloc((size_t)ng * (size_t)np * 32 + 16);
+	d->bfp = malloc(sizeof(int32_t) * (size_t)oc);
+	d->flp = malloc(sizeof(float) * (size_t)oc);
+	d->bf = malloc(sizeof(int32_t) * (size_t)oc);
+	d->b0 = malloc(sizeof(int32_t) * (size_t)oc);
+	d->fl0 = malloc(sizeof(float) * (size_t)oc);
+	if (!d->w || !d->wi || !d->bfp || !d->flp || !d->bf || !d->b0 || !d->fl0)
+		return mx2_dw_free(d), -1;
+	memcpy(d->w, w, (size_t)taps * (size_t)oc);
+	for (long i = 0; i < (long)taps * oc; i++)
+		if (w[i] == -128)
+			return mx2_dw_free(d), -1;
+	for (int o = 0; o < oc; o++) {
+		int32_t fold = 0;
+
+		for (int t = 0; t < taps; t++)
+			fold += 128 * w[(long)t * oc + o];
+		d->bf[o] = (int32_t)((uint32_t)B[o] + (uint32_t)fold);
+	}
+	for (int g = 0; g < ng; g++) {
+		for (int p = 0; p < np; p++)
+			for (int h = 0; h < 2; h++)
+				for (int i = 0; i < 8; i++) {
+					int c = g * 16 + h * 8 + i, ta = 2 * p, tb = 2 * p + 1;
+					int8_t *dst = d->wi + ((long)g * np + p) * 32 + h * 16 + i * 2;
+
+					dst[0] = w[(long)ta * oc + c];
+					dst[1] = tb < taps ? w[(long)tb * oc + c] : 0;
+				}
+		for (int k = 0; k < 16; k++)
+			d->bfp[g * 16 + k] = d->bf[g * 16 + perm[k]], d->flp[g * 16 + k] = Fl[g * 16 + perm[k]];
+	}
+	memcpy(d->b0, B, sizeof(int32_t) * (size_t)oc);
+	memcpy(d->fl0, Fl, sizeof(float) * (size_t)oc);
+	d->kh = kh, d->kw = kw, d->oc = oc, d->ng = ng, d->np = np;
+	return 0;
+}
+
+void mx2_dw_free(struct mx2dw *d)
+{
+	free(d->w), free(d->wi), free(d->bfp), free(d->flp), free(d->bf), free(d->b0), free(d->fl0);
+	memset(d, 0, sizeof(*d));
+}
+
+#if CONV_HAVE_MXU2
+static const uint8_t dw_rlo[16] __attribute__((aligned(16))) = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+static const uint8_t dw_rhi[16] __attribute__((aligned(16))) = { 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+static const uint32_t dw_mev[4] __attribute__((aligned(16))) = { 1, 1, 1, 1 };
+static const uint32_t dw_mod[4] __attribute__((aligned(16))) = { 0x10000, 0x10000, 0x10000, 0x10000 };
+
+/* v24 = interleave-low selector, v25 = high, v26 = even-halfword mask, v27 = odd; v0..v3 = the accumulators */
+static inline void dw_begin(void)
+{
+	register const void *a __asm__("$8") = dw_rlo;
+	register const void *b __asm__("$9") = dw_rhi;
+	register const void *c __asm__("$10") = dw_mev;
+	register const void *e __asm__("$11") = dw_mod;
+
+	__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(25, 0, GP1) LU1Q(26, 0, GP2) LU1Q(27, 0, GP3) : : "r"(a), "r"(b), "r"(c), "r"(e) : "memory");
+}
+
+static inline void dw_zero(void)
+{
+	__asm__ volatile(LI(0, 0, DF_W) LI(1, 0, DF_W) LI(2, 0, DF_W) LI(3, 0, DF_W) : : : "memory");
+}
+
+/* one tap pair: a, b = 16 channel bytes (x codes, not yet xored), w = 32 bytes of interleaved weights */
+static inline void dw_pair(const uint8_t *a, const uint8_t *b, const int8_t *w)
+{
+	register const void *pa __asm__("$8") = a;
+	register const void *pb __asm__("$9") = b;
+	register const void *pw __asm__("$10") = w;
+
+	__asm__ volatile(
+		LU1Q(4, 0, GP0) LU1Q(5, 0, GP1) XORIB(4, 4, 0x80) XORIB(5, 5, 0x80)
+		SHUFV(6, 5, 4, 24) SHUFV(7, 5, 4, 25)
+		LU1Q(8, 0, GP2) LU1Q(9, 16, GP2)
+		DOTPS(10, 6, 8, DF_H) DOTPS(11, 7, 9, DF_H)
+		DADDS(0, 10, 26, DF_W) DADDS(1, 10, 27, DF_W) DADDS(2, 11, 26, DF_W) DADDS(3, 11, 27, DF_W)
+		: : "r"(pa), "r"(pb), "r"(pw) : "memory");
+}
+
+/* acc v0..v3 + bf -> t[16] (permuted channel order), v20..v23 hold the requant constants */
+static inline void dw_finish(const int32_t *bfp, const float *flp, int32_t *t)
+{
+	register const void *b __asm__("$9") = bfp;
+	register const void *f __asm__("$10") = flp;
+	register void *o __asm__("$11") = t;
+
+	__asm__ volatile(
+		LU1Q(4, 0, GP1) LU1Q(5, 16, GP1) LU1Q(6, 32, GP1) LU1Q(7, 48, GP1)
+		LU1Q(8, 0, GP2) LU1Q(9, 16, GP2) LU1Q(10, 32, GP2) LU1Q(11, 48, GP2)
+		ADD(0, 0, 4, DF_W) ADD(1, 1, 5, DF_W) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
+		V_CVTS(0, 0) V_CVTS(1, 1) V_CVTS(2, 2) V_CVTS(3, 3)
+		V_FMUL(0, 0, 8) V_FMUL(1, 1, 9) V_FMUL(2, 2, 10) V_FMUL(3, 3, 11)
+		V_FMAX(0, 0, 20) V_FMAX(1, 1, 20) V_FMAX(2, 2, 20) V_FMAX(3, 3, 20)
+		V_FMIN(0, 0, 21) V_FMIN(1, 1, 21) V_FMIN(2, 2, 21) V_FMIN(3, 3, 21)
+		V_CVTFS(0, 0) V_CVTFS(1, 1) V_CVTFS(2, 2) V_CVTFS(3, 3)
+		MAXS(0, 0, 22, DF_W) MAXS(1, 1, 22, DF_W) MAXS(2, 2, 22, DF_W) MAXS(3, 3, 22, DF_W)
+		MINS(0, 0, 23, DF_W) MINS(1, 1, 23, DF_W) MINS(2, 2, 23, DF_W) MINS(3, 3, 23, DF_W)
+		SU1Q(0, 0, GP3) SU1Q(1, 16, GP3) SU1Q(2, 32, GP3) SU1Q(3, 48, GP3)
+		: : "r"(b), "r"(f), "r"(o) : "memory");
+}
+#endif
+
+void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padval, const uint8_t *x, int H, int W, int ps, const uint8_t *lut,
+		uint8_t *q)
+{
+	int kh = d->kh, kw = d->kw, oc = d->oc, taps = kh * kw, np = d->np, ng = d->ng;
+	int OH = (H + 2 * pad + pad_x - kh) / stride + 1;
+	int OW = (W + 2 * pad + pad_x - kw) / stride + 1;
+	uint8_t padb[16] __attribute__((aligned(16)));
+#if CONV_HAVE_MXU2
+	static const int perm[16] = { 0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15 };
+	int32_t t[16] __attribute__((aligned(16)));
+	const uint8_t *tp[64];
+#else
+	int32_t acc[2048];
+#endif
+
+	(void)np, (void)ng;
+	memset(padb, padval, sizeof(padb));
+	if (taps > 64 || oc > 2048)
+		return;
+	for (int oy = 0; oy < OH; oy++)
+		for (int ox = 0; ox < OW; ox++) {
+			uint8_t *o = q + ((long)oy * OW + ox) * oc;
+#if CONV_HAVE_MXU2
+			for (int ky = 0; ky < kh; ky++)
+				for (int kx = 0; kx < kw; kx++) {
+					int iy = oy * stride + ky - pad, ix = ox * stride + kx - pad;
+
+					tp[ky * kw + kx] = iy < 0 || iy >= H || ix < 0 || ix >= W ? NULL : x + ((long)iy * W + ix) * ps;
+				}
+			rq_begin();
+			dw_begin();
+			for (int g = 0; g < ng; g++) {
+				dw_zero();
+				for (int p = 0; p < np; p++) {
+					const uint8_t *a = tp[2 * p] ? tp[2 * p] + 16 * g : padb;
+					const uint8_t *b = 2 * p + 1 < taps ? (tp[2 * p + 1] ? tp[2 * p + 1] + 16 * g : padb) : padb;
+
+					dw_pair(a, b, d->wi + ((long)g * np + p) * 32);
+				}
+				dw_finish(d->bfp + 16 * g, d->flp + 16 * g, t);
+				for (int k = 0; k < 16; k++)
+					o[16 * g + perm[k]] = lut[t[k] + 1];
+			}
+#else
+			memset(acc, 0, sizeof(int32_t) * (size_t)oc);
+			for (int ky = 0; ky < kh; ky++)
+				for (int kx = 0; kx < kw; kx++) {
+					int iy = oy * stride + ky - pad, ix = ox * stride + kx - pad;
+					const int8_t *wr = d->w + ((long)ky * kw + kx) * oc;
+
+					for (int c = 0; c < oc; c++)
+						acc[c] += wr[c] * (iy < 0 || iy >= H || ix < 0 || ix >= W ? padval : x[((long)iy * W + ix) * ps + c]);
+				}
+			rq_row(acc, d->b0, d->fl0, lut, o, oc);
+#endif
+		}
+}
