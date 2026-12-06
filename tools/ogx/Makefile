@@ -100,17 +100,17 @@ ogx-nna.mips: ogxmain.c ogx.c conv_mxu2.c nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nna
 	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(ONNA)/be_mxu3.c -pthread -lm
 
 # T31 (Wyze v3, MXU2): the OGX executor with `-e mxu2` (dense convs on the MXU2, exact int32 sums), static mips32r2.
-# MIPSCC=mipsel-linux-gnu-gcc works; the MXU2 instructions are .word encodings (ojzdl/mxu2.h)
-T31SRC = ../ojzdl/ojzdl_mxu2.c
-T31FLAGS = -march=mips32r2 -DOGX_MXU2 -DOJZDL_MXU2 -static
+# MIPSCC=mipsel-linux-gnu-gcc works; the MXU2 instructions are .word encodings (mxu2.h)
+T31SRC = dot_mxu2.c
+T31FLAGS = -march=mips32r2 -DOGX_MXU2 -static
 ogx-t31.mips: ogxmain.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogx.h $(ONNA)/nnacpu.h $(ONNA)/nnaeng.h $(T31SRC)
 	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(T31SRC) -pthread -lm
 
 nntest-t31.mips: nntest.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogx.h $(ONNA)/nnacpu.h $(ONNA)/nnaeng.h $(T31SRC)
 	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ nntest.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(T31SRC) -pthread -lm
 
-pipeline-t31.mips: $(PLSRC) $(T31SRC) conv_mxu2.c nn.h ogx.h ogxdec5.h
-	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ $(PLSRC) $(T31SRC) -pthread -lm
+pipeline-t31.mips: $(PLSRC) $(T31SRC) ../ojzdl/ojzdl_mxu2.c conv_mxu2.c nn.h ogx.h ogxdec5.h
+	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -DOJZDL_MXU2 -o $@ $(PLSRC) $(T31SRC) ../ojzdl/ojzdl_mxu2.c -pthread -lm
 
 mx2test: mx2test.c conv_mxu2.c conv_mxu2.h $(ONNA)/nnacpu.c
 	$(CC) $(INC) $(CFLAGS) $(WARN) $(FP) -o $@ mx2test.c conv_mxu2.c $(ONNA)/nnacpu.c -lm

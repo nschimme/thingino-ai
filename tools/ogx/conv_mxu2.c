@@ -9,8 +9,9 @@
 #include <string.h>
 #include "conv_mxu2.h"
 #if CONV_HAVE_MXU2
-#include "../ojzdl/ojzdl_mxu2.h"
-#include "../ojzdl/mxu2.h"
+#include "mxu2.h"
+/* dot_mxu2.c */
+void mx2_dot4x4(const int8_t *x, size_t npx, int ci, const int8_t *w, int co, int32_t *acc);
 #endif
 
 #define STRIP 32	/* output pixels per im2col strip (a multiple of 4) */
@@ -88,7 +89,7 @@ size_t mx2_scratch_bytes(const struct mx2conv *c, int oc)
 static void dot(const int8_t *x, int npx, int kp, const int8_t *w, int co, int32_t *acc)
 {
 #if CONV_HAVE_MXU2
-	ojzdl_head4x4_mxu2(x, (size_t)npx, kp, w, co, acc);
+	mx2_dot4x4(x, (size_t)npx, kp, w, co, acc);
 #else
 	for (int p = 0; p < npx; p++)
 		for (int o = 0; o < co; o++) {

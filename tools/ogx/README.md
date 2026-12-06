@@ -10,3 +10,6 @@ make MIPSCC=mipsel-linux-gnu-gcc ogx-t31.mips   # Wyze v3; also ogx-nna.mips, nn
 ```
 
 `ogx-t31.mips -e mxu2 [-T|-TT] [-n N] model.ogx input.rgb out-prefix` (`-T` totals, `-TT` per op). `ogxrun.sh` and `yoloxrun.sh` run it on a board.
+
+`dot_mxu2.c` and `mxu2.h` are copies of the MXU2 dot kernels and instruction encodings from `../ojzdl` (frozen), so OGX does not depend on that tree
+(only `pipeline-t31` still links `../ojzdl/ojzdl_mxu2.c`, for the NV12 resize).
