@@ -106,6 +106,16 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   **Projection with everything bounded done: 226 - 25 (small-ic 1x1) - 15 (depthwise like ojzdl: weights in registers, one asm per pixel) - 10 (stem) - 3 (add) = ~173 ms
   (1.7x ojzdl). 150 needs a faster dot for ic >= 64 and no known exact way exists on this ISA (see the K bound).** Tell the owner; depthwise / stem / add
   (~28 ms, low risk) come first, the small-ic 1x1 kernel (~25 ms) is a big build for the same.
+  **Scoreboard (v3, raptor stopped, `-T`, same session):** reorg head 287.8 -> B1 (shared LUTs + vector stage 2) 258.6 -> stem fused ~245 -> depthwise stage 2 ~226 ->
+  trimmed clamps ~221.4 -> head4x4 first chunk without the 16 LI **~219 ms** (`ogx-t31 -T`: yoloxn 218.1; ojzdl 101.6 min / 106.6 avg; yolov9-t 395-398).
+  Remaining levers and their estimates: depthwise like ojzdl ~-15, stem ~-10, small-ic 1x1 kernel ~-25, add ~-3, the 9 LUT convs ~-6 => ~160-170 ms at best.
+  **yolov9-t vs yoloxn on the T31 (the question: could yolov9 be the path that makes ojzdl obsolete?):** none of the yoloxn work carries over, because yolov9 uses the
+  exact SiLU LUT (act 5, a 32 KB gather table per scale class, not an affine map): 401 ms before this session's work, 395-398 ms now (conv 365 of 396; 139 convs, 35 of them with
+  oc not a multiple of 16: 31.8 ms on the unfused path; add 6.9, concat 6.3). It is ~1.8x slower than yoloxn in OGX and ~3.7x slower than ojzdl's yoloxn, and ojzdl cannot
+  run yolov9 at all (the venus/jzdl converters crash on Resize/Gather). Accuracy: only agreement-with-float numbers exist for yolov9 here, no labelled AP50, and its weights licence
+  is unverified (yoloxn: Apache-2.0, AP50 22.978 vs float 22.489 on 3 classes). So yolov9 is not the better replacement path; it is the "model the legacy runtime cannot carry" case.
+  If yolov9 matters on the T31, the lever is its requant (exact SiLU: vectorize the 32-segment piecewise function with a SHUFV segment lookup, needs a float add in mxu2.h: not yet verified)
+  and the oc%16 != 0 convs.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
   fixed `perm` into the last SHUFV control, then B2.
   Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
