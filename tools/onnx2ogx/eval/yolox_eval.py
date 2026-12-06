@@ -9,7 +9,7 @@ same matching as evalsim.agreement).
 import argparse, os, subprocess, sys, tempfile
 import numpy as np
 import onnx, onnxruntime as ort
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import evalsim, ogx, quant, yolox_dec as yd
 
 ap = argparse.ArgumentParser()

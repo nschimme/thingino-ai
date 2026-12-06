@@ -9,7 +9,7 @@ every detection with score >= 0.05. Caveat: COCO is not the model's training dom
 subsets plus its own data), so absolute numbers are not the release's AP50s; the point is the comparison of the runtimes."""
 import json, os, pickle, sys
 import numpy as np
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import quant, evalsim
 
 dump, ann, evd = sys.argv[1:4]
