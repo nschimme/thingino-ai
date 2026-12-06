@@ -182,9 +182,10 @@ void mx2_dot4x4(const int8_t *x, size_t npx, int ci, const int8_t *w, int co, in
 	size_t px, n4 = npx & ~(size_t)3;
 	int o, c, k, o4 = co & ~3, nc = ci / 16;
 	__asm__ volatile(LI(31, 1, DF_H) ::: "memory");
-	for (px = 0; px < n4; px += 4) {
-		const int8_t *xb = x + px * ci;
-		for (o = 0; o < o4; o += 4) {
+	/* o-group outer, pixel quad inner: one group's weights (4 x ci bytes) stay in the L1 data cache across the strip's quads */
+	for (o = 0; o < o4; o += 4)
+		for (px = 0; px < n4; px += 4) {
+			const int8_t *xb = x + px * ci;
 			register const int8_t *x0 __asm__("$8") = xb;
 			register const int8_t *x1 __asm__("$9") = xb + ci;
 			register const int8_t *x2 __asm__("$10") = xb + 2 * ci;
@@ -215,7 +216,10 @@ void mx2_dot4x4(const int8_t *x, size_t npx, int ci, const int8_t *w, int co, in
 				                 : : "r"(ctl), "r"(a0), "r"(a1), "r"(a2), "r"(a3), "m"(hsum_ctl) : "memory");
 			}
 		}
-		for (; o < co; o++) /* outputs past the last group of 4 */
+	for (px = 0; px < n4; px += 4) {
+		const int8_t *xb = x + px * ci;
+
+		for (o = o4; o < co; o++) /* outputs past the last group of 4 */
 			for (k = 0; k < 4; k++) {
 				int32_t s = 0;
 				for (c = 0; c < ci; c++)

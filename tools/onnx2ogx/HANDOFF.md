@@ -128,6 +128,10 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   so expect ~-30 ms of the 64, not all of it; (3) a direct kxk path that XORs each input tensor once and reads taps from the rows instead of the im2col copy (~-20 of the 36 ms fill, needs one
   tensor-sized scratch: RSS); (4) the dense 3x3 dot itself (196 ms) has no cheap exact lever: the int16 span bound kills ojzdl's trick, and head4x4 is already within ~2x of PW_STEP's rate.
   Realistic: 396 -> ~320 ms for yolov9-t, still 3x ojzdl's yoloxn.
+  **Loop interchange in `mx2_dot4x4` (o-group outer, pixel quad inner): yolov9 401 -> ~376 ms, yoloxn 219 -> ~215 ms** (raptor stopped, back to back, heads md5-identical, `mx2test` 1408 cases on the
+  board 0 differ). The weight matrix (ocp x kp, up to 55 KB for 96->64 3x3) was being re-read from L2 for every quad of a strip; per group it now stays in L1 (the 32-pixel input strip is ~18 KB).
+  After the interchange `STRIP=64` is WORSE (yolov9 ~400: the strip no longer fits L1 with the weights) and `STRIP=16` is the same as 32 within noise: keep 32. Throughput by weight size
+  was flat (2.7-3.0 GMAC/s above 16 KB) before the change, so the host-side bin check alone would not have predicted this; measure.
   **Estimate discipline:** measured gains this session have been 35-50% of the estimates (clamps 10 -> 3.5 ms, zeroings 4 -> 2). The remaining estimates (depthwise 15, stem 10, small-ic 1x1 25, add 3,
   LUT convs 6 = ~59 ms) discounted the same way give ~190-200 ms, not 160-170; 150 is unlikely. Do the board harness before the small-ic 1x1 build.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
