@@ -117,6 +117,17 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   raptor-hal#30 lists an open PyTorch -> JZDL converter for the T31); check before claiming it. Accuracy: only agreement-with-float numbers exist for yolov9 here, no labelled AP50, and its
   weights licence is unverified (yoloxn: Apache-2.0, AP50 22.978 vs float 22.489 on 3 classes).
   If yolov9 matters on the T31 the lever is its requant: vectorize the 32-segment piecewise function (a SHUFV 32-entry segment lookup plus a float add; MXU2 float add not yet verified in `mxu2.h`).
+  **yolov9-t measured split (v3, raptor stopped, `-TT -n 6` 399 ms; knockouts as for yoloxn, throwaway):** dense kxk convs 271 ms (68%): dot **196**, requant 38, fill 32;
+  1x1 convs 66.5: dot 41.5, requant 26, fill ~4; stem 20.5 (fill ~8, dot ~6); **avgpool 14.4 (3 scalar 2x2 AvgPool ops, op 9 alone 8.9 ms)**; float heads 10.5; add 6.6; concat 6.2.
+  The dense convs are many and small: 26 of 3x3 16->16 (61 ms), 24 of 24->24 (25.7), 16 of 32->32 (24.7), 10 of 64->64 (94.7). So for yolov9 the dot kernel is the whole story (49% of the
+  frame), requant is 64 ms (16%), fill 36 ms (9%), avgpool 14 ms (3.6%); depthwise does not exist in it. yoloxn's gains came from levers yolov9 does not have (single-slope tables,
+  depthwise, the NNA im2col flag on the stem) except the shared LUTs, stem fusion and the dot-kernel zeroing, which together took it 401 -> 396 ms.
+  Levers for yolov9, in order of certainty: (1) vectorize the 2x2 AvgPool (~-12 ms, exact integer arithmetic, trivial); (2) exact vector SiLU: MXU2 HAS float add (FADD minor 0, FSUB minor 1 in the 3RFP group,
+  `target/mips/tcg/mxu2.decode`), so `nna_silu_lut`'s own chain can be done in vector form (sc = min(t >> 10, 31); y = f32(y[sc]) + f32(dy[sc]) * f32(t - 1024 sc) * 2^-10; q = clip8(rint(y * 2^-7)),
+  per-lane y[sc] / dy[sc] through SHUFV byte planes of the 32-entry table, exact by construction) but it is ~140 MXU instructions per 16 channels against ~80 scalar ones plus cache misses today,
+  so expect ~-30 ms of the 64, not all of it; (3) a direct kxk path that XORs each input tensor once and reads taps from the rows instead of the im2col copy (~-20 of the 36 ms fill, needs one
+  tensor-sized scratch: RSS); (4) the dense 3x3 dot itself (196 ms) has no cheap exact lever: the int16 span bound kills ojzdl's trick, and head4x4 is already within ~2x of PW_STEP's rate.
+  Realistic: 396 -> ~320 ms for yolov9-t, still 3x ojzdl's yoloxn.
   **Estimate discipline:** measured gains this session have been 35-50% of the estimates (clamps 10 -> 3.5 ms, zeroings 4 -> 2). The remaining estimates (depthwise 15, stem 10, small-ic 1x1 25, add 3,
   LUT convs 6 = ~59 ms) discounted the same way give ~190-200 ms, not 160-170; 150 is unlikely. Do the board harness before the small-ic 1x1 build.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
