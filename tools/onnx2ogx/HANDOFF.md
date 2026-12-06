@@ -87,6 +87,15 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   Depthwise knockouts after that (ms of the 45.1): skipping the finish + store 13.6, skipping `dw_pair` 12.6, fixed tap pointers 4.9, the rest ~14 (zero, loop,
   per-group bias loads). ojzdl does all 37 depthwise ops in 16.5 ms. Per pixel-group (16 channels x 9 taps) we still spend ~350 ns: the MXU2 latency
   chains (one pixel feeds one v0-v3 chain) are the suspect; next try 2-4 pixels per asm statement with independent accumulators.
+  **Shape-restricted knockouts (raptor stopped, `-TT -n 8`, throwaway `KO=dot1,fill1,rq1,dots,fills,rqs` flags in `conv_impl`, never committed; 226-228 ms total):**
+  1x1 convs 142.5 ms = dot **101.9** + requant (stage 1 + vector stage 2 + store) **40.0** + strip fill **6.6** (+0.7 left); stem 23.5 ms = fill ~11.4 + dot ~8 + requant ~4.5.
+  So for 1x1 the fill is not worth chasing; the dot kernel is: 0.30 GMAC in 102 ms = 3.0 GMAC/s against ojzdl's whole 1x1 class (requant included) at 61.7 ms.
+  head4x4 does 256 MACs per 40 instructions in its inner chunk (6.4 MAC/instr; ojzdl's PW_STEP ~9) but pays ~70 fixed instructions per 4x4 block
+  (16 LI, 4 control loads, the HB_SUM SHUFV/ADD chain, 4 SU1Q), which is ~65% of the work at ic = 16 and ~30% at ic = 64.
+  Projection for 150 ms (needs -76 from 226): depthwise rewrite ~-15, stem ~-10, add ~-3, which leaves ~48 for the 1x1 class (142 -> ~95: dot 102 -> ~50
+  plus requant 40 -> ~35). Only a 2x faster dot achieves that; the int16-weights / output-channels-in-lanes candidate removes the fixed block cost but has
+  the same ~6.4 MAC/instr core, so a realistic outcome is dot ~75 and a total of ~170-175 ms. Benchmark it on the board (standalone harness, end-to-end per op
+  incl. requant) before building it into `conv_impl`; `tools/ogx/` deploy with a script that fails the build and checks the md5 on the camera.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
   fixed `perm` into the last SHUFV control, then B2.
   Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
