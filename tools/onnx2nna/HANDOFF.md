@@ -20,13 +20,21 @@ documents live in `docs/` (`ogx-format.md`, `ogx-nn-api.md`, `ogx-package.md`, `
 Models: `yoloxn` v1 (Apache-2.0, the default detector) and `yolov9-t` (test model; its weights licence
 is unverified). Opt-in `convert.py --qsum` (act 6) lets the NNA requantize.
 
-Measured on a T41 (T110 and Wyze Cam v4, rvd stopped), bit-exact against the host CPU run:
+Network time on a T41, rvd stopped, heads bit-exact against the host CPU run (`-c`: every requant 0 differ):
 
-| Model | OGX network | Notes |
-|---|---|---|
-| yoloxn v1, `--qsum` | ~32 ms (T110); 50 ms without `--qsum` (v4) | `pipeline -e nna` 37.5 ms per frame on the T110 |
-| yoloxt v1 | 90.6 ms (v4) | ties the venus `.bin` path |
-| yolov9-t | ~52-54 ms | |
+| Model | Board | OGX default requant | OGX `--qsum` | venus `.bin` (onnaq) |
+|---|---|---|---|---|
+| yoloxn v1 | T110 | 50.7 ms | 32.2 ms | 55.4 ms (avg) |
+| yoloxn v1 | Wyze Cam v4 | 50.1 ms | not measured | 55.4 ms (avg) |
+| yoloxt v1 | Wyze Cam v4 | 90.6 ms | 60.8 ms | 91.7 ms (avg) |
+| yolov9-t | T110 | ~52 ms | not measured | n/a |
+
+`pipeline -e nna` for yoloxn on the T110 is 37.5 ms per frame with `--qsum`. On yoloxt, `--qsum` is about
+33% faster than the venus path and as accurate as float (val AP50 person/pet/vehicle .662/.830/.622
+against float .661/.840/.622 and onnaq .649/.824/.607), provided the calibration frames are in-domain.
+Peak RSS of yoloxt `--qsum` on the v4 is 10.0 MB (14.3 MB before the per-conv weight release). Beside a
+live, streaming `rvd` (its own detector off) a 60-minute run showed no NNA resets and both streams held
+25 fps; `nn_run` is then about 95 ms because the CPU is shared.
 
 Details, the dropped experiments and the T31 numbers are in `docs/ogx-t31.md`. The gate was last run
 green (including the ASan fuzz and the two-run determinism check) on the PR #105 branch.
@@ -43,8 +51,9 @@ green (including the ASan fuzz and the two-run determinism check) on the PR #105
   Keep heads bit-exact to `-e cpu` (`-c`, `mx2test`, the package golden, the gate). Estimated floor is
   1.5-2x `ojzdl` (an estimate). Settle first whether it beats keeping `ojzdl` on the T31 and using OGX only
   for models `ojzdl` cannot carry.
-- **T41:** yoloxt spends ~27% of its time in the nine convs whose output channels are not a multiple of 16.
-  Stem is 7.0 ms against 5.9 ms for the venus path.
+- **T41:** the remaining per-op gap to the venus path on yoloxt is the stem (7.0 vs 5.9 ms with `--qsum`).
+  `--qsum` is opt-in; making it the default is a decision on the accuracy bar (yoloxn AP50 mean dropped
+  0.29 points with it).
 - **Converter coverage:** Pad (can fold into a Conv), Reshape, Transpose, more than one input tensor.
 - **Accuracy:** an in-domain AP50 set; retune `class_thresholds` when swapping runtimes (OGX scores track
   float, onnaq's run lower); calibrate on in-domain frames (COCO calibration costs ~4.5 dB head SQNR).
