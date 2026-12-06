@@ -72,6 +72,11 @@ this repo should therefore keep `nn.h` backend-neutral and not grow IMP or rapto
   them through the gather; the mxu2 engine does not use the im2col view, so it now fuses and takes the vector stage 2: **254 -> 245 ms with raptor
   stopped** (`/etc/init.d/S31raptor stop`; with rvd/go2rtc running the same binaries read 330-350 ms, so always stop it and restore it), heads
   md5-identical, `-c` 114/114.
+  **Budget at 244 ms (raptor stopped; `-T`, throwaway knockout that skips the strip-path requant, never committed): without it 206.5 ms, so the
+  remaining strip requant costs ~37 ms (was ~125 before B1).** The other 206 ms is dot, strip fill (~28), depthwise (its requant is still the LUT), adds and
+  concats (~21), and the per-op overhead. To reach 150 ms we need -94 ms: removing the whole remaining strip requant would give 37, so B2 (dot) plus the
+  depthwise/fill work must deliver at least ~57 ms more, i.e. the dot kernel must get about 45% faster. That is a stretch (ojzdl does all its 1x1 convs,
+  requant included, in ~62 ms). A realistic outcome is ~180-200 ms (1.8-2x ojzdl); say so to the owner before spending weeks on it.
   Next (cheap checks first): `nn_load` time (the fit runs at load), `-TT` for the 9 LUT convs and the depthwise ops; depthwise stage 2 = fold the
   fixed `perm` into the last SHUFV control, then B2.
   Savings needed (as planned before B1): ~135 ms. In order (each: implement, `mx2test`, gate, camera A/B, keep only if faster, own commit):
