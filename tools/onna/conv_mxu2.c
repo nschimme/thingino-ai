@@ -346,7 +346,7 @@ int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, con
 	int taps = kh * kw, np = (taps + 1) / 2, ng = oc / 16;
 
 	memset(d, 0, sizeof(*d));
-	if (oc % 16 || oc < 16 || taps < 1)
+	if (oc % 16 || oc < 16 || taps < 1 || taps > 64 || oc > 2048)
 		return -1;
 	d->w = malloc((size_t)taps * (size_t)oc);
 	d->wi = malloc((size_t)ng * (size_t)np * 32 + 16);
@@ -469,10 +469,8 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 	int32_t acc[2048];
 #endif
 
-	(void)np, (void)ng;
+	(void)np, (void)ng, (void)taps;
 	memset(padb, padval, sizeof(padb));
-	if (taps > 64 || oc > 2048)
-		return;
 	for (int oy = 0; oy < OH; oy++)
 		for (int ox = 0; ox < OW; ox++) {
 			uint8_t *o = q + ((long)oy * OW + ox) * oc;

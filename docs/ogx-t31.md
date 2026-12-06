@@ -189,3 +189,23 @@ Sensitivity of the model to this preprocessing (`tools/onnx2nna/prep_cmp.py`, fl
 - (a) New models the legacy runtimes cannot carry (yolov9: magik crashes on Resize/Gather) go through OGX; the legacy runtimes stay the shipping path per chip and per model until parity. All three coexist.
 - (b) For new models the OGX golden plus agreement with onnxruntime defines correctness; bit-exactness to the legacy `.bin` only if the importer route is chosen.
 - (c) T31 board: a Wyze Cam v3; device runs write only under `/mnt/mmcblk0p1/`.
+
+## T31 speed, 2026-12: fused requant, vector requant, MXU2 depthwise
+
+Wyze v3, raptor fully stopped (`/etc/init.d/S31raptor stop`; `raptorctl rvd stop` alone is not enough: a supervisor brought rvd back mid-run and
+inflated an earlier set of timings), yoloxn, `ogx-t31 -e mxu2 -T -n 8`, mean ms per run, heads md5-equal to the host `-e cpu` run, `-c` 114 convs 0 differ,
+`mx2test` 0 differ on the board and the host after every step:
+
+| Step | ms per run |
+|---|---|
+| before (separate sums + scalar float requant) | 733 |
+| requant fused into the conv strip loop (S never goes through memory; `OGX_NOFUSE=1` turns it off) | 696 |
+| requant on the MXU2 vector float unit (ADD.w, VCVTS, FMUL, FMAX/FMIN, VCVTFS, MAXS/MINS; the LUT gather stays scalar) | 463 |
+| depthwise on MXU2 (SHUFV tap pairs, DOTPS.h, DADDS.w widen) with the same fused vector requant | **311** |
+
+`ojzdlrun` on `yoloxn-v1_t31.bin`, same minute: 101.2 ms min, 102.1 avg. OGX is now about 3.0x slower than the legacy runtime (was 7.5x).
+The vector float ops follow QEMU's `mxu2.decode` (gtxaspec fork); they do the same operations in the same order as the scalar path (int to f32,
+multiply, clamp, round to nearest even), so the bytes are the same, and `mx2test` checks them against `nna_requant_silu` including |S+B| > 2^24,
+scales 1e-12 to 1e9 and rounding ties. The `-T` requant share counts only the convs that are not fused.
+Where the time goes now (`-TT`): stem 33 ms (scalar im2col, ic = 3), dense sums the rest. Next levers: stem, the dense kernel (about 1.5 of 3.5
+GMAC/s), sharing identical SiLU LUTs (memory: 12.7 MB vs `ojzdl` 3.0 MB).
