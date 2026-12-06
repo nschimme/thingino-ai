@@ -984,6 +984,8 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 
 		int acc[1024];
 
+		if (g_mxu2 && !mx2_avgpool(x->data, H, W, C, k, (int)o->kw, s, y->data))
+			return 0;
 		if (C > 1024)
 			BAD("avgpool with %d channels (max 1024)", C);
 		for (int oy = 0; oy < OH; oy++)

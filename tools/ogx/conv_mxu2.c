@@ -936,3 +936,67 @@ void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padva
 #endif
 		}
 }
+
+/* ------------------------------------------------------------------------------------------------
+ * average pool: bytes zero-extended to halfwords (SHUFV against zero), summed, + n / 2, >> log2(n) (n <= 16: the sum is at most 4080),
+ * narrowed back with SHUFV. v0 / v1 = the sums of channels 0..7 / 8..15, v2 = a tap, v3 / v4 = its halfwords, v5 = 0, v6 = n / 2,
+ * v7 / v8 = the zero-extension controls, v9 = the narrowing control. */
+#if CONV_HAVE_MXU2
+static const uint8_t ap_sel[3][16] __attribute__((aligned(16))) = {
+	{ 0, 1, 2, 1, 4, 1, 6, 1, 8, 1, 10, 1, 12, 1, 14, 1 },		/* halfwords of bytes 0..7 (cat[2i] = t[i]; byte 1 of cat is zero) */
+	{ 16, 1, 18, 1, 20, 1, 22, 1, 24, 1, 26, 1, 28, 1, 30, 1 },	/* bytes 8..15 */
+	{ 0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29 },	/* low bytes of the halfwords of t, then of s */
+};
+#endif
+
+int mx2_avgpool(const uint8_t *x, int H, int W, int C, int kh, int kw, int stride, uint8_t *y)
+{
+#if CONV_HAVE_MXU2
+	int n = kh * kw, sh = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : n == 8 ? 3 : n == 16 ? 4 : -1;
+	int OH = (H - kh) / stride + 1, OW = (W - kw) / stride + 1;
+	register const void *c0 __asm__("$8") = ap_sel[0];
+	register const void *c1 __asm__("$9") = ap_sel[1];
+	register const void *c2 __asm__("$10") = ap_sel[2];
+
+	if (sh < 0 || C % 16 || C > 4096 || H < kh || W < kw || stride < 1 || ((uintptr_t)x & 15) || ((uintptr_t)y & 15))
+		return -1;
+	__asm__ volatile(LU1Q(7, 0, GP0) LU1Q(8, 0, GP1) LU1Q(9, 0, GP2) LI(5, 0, DF_H) : : "r"(c0), "r"(c1), "r"(c2) : "memory");
+	{
+		int16_t half[8] __attribute__((aligned(16)));
+		register const void *hp __asm__("$8") = half;
+
+		for (int i = 0; i < 8; i++)
+			half[i] = (int16_t)(n / 2);
+		__asm__ volatile(LU1Q(6, 0, GP0) : : "r"(hp), "m"(half) : "memory");
+	}
+	for (int oy = 0; oy < OH; oy++)
+		for (int ox = 0; ox < OW; ox++) {
+			uint8_t *yo = y + ((long)oy * OW + ox) * C;
+
+			for (int c = 0; c < C; c += 16) {
+				register const uint8_t *p __asm__("$8");
+				register uint8_t *q __asm__("$9") = yo + c;
+
+				__asm__ volatile(ADD(0, 6, 5, DF_H) ADD(1, 6, 5, DF_H) ::: "memory");	/* the sums start at n / 2 */
+				for (int ky = 0; ky < kh; ky++)
+					for (int kx = 0; kx < kw; kx++) {
+						p = x + (((long)oy * stride + ky) * W + (long)ox * stride + kx) * C + c;
+						__asm__ volatile(LU1Q(2, 0, GP0) SHUFV(3, 5, 2, 7) SHUFV(4, 5, 2, 8) ADD(0, 0, 3, DF_H) ADD(1, 1, 4, DF_H) : : "r"(p) : "memory");
+					}
+				if (sh)
+					__asm__ volatile(SRAI(0, 0, 1, DF_H) SRAI(1, 1, 1, DF_H) ::: "memory");
+				if (sh > 1)
+					__asm__ volatile(SRAI(0, 0, 1, DF_H) SRAI(1, 1, 1, DF_H) ::: "memory");
+				if (sh > 2)
+					__asm__ volatile(SRAI(0, 0, 1, DF_H) SRAI(1, 1, 1, DF_H) ::: "memory");
+				if (sh > 3)
+					__asm__ volatile(SRAI(0, 0, 1, DF_H) SRAI(1, 1, 1, DF_H) ::: "memory");
+				__asm__ volatile(SHUFV(2, 1, 0, 9) SU1Q(2, 0, GP1) : : "r"(q) : "memory");
+			}
+		}
+	return 0;
+#else
+	(void)x, (void)H, (void)W, (void)C, (void)kh, (void)kw, (void)stride, (void)y;
+	return -1;
+#endif
+}

@@ -278,6 +278,48 @@ static int fit_test(void)
 	return bad;
 }
 
+/* the average pool against the scalar definition (ogx.c): q = (sum + n / 2) / n */
+static int ap_test(int cases)
+{
+	int bad = 0, done = 0;
+
+	for (int n = 0; n < cases; n++) {
+		static const int ks[] = { 1, 2, 2, 2, 4 }, cs[] = { 16, 32, 48, 64, 128 };
+		int k = ks[rnd() % 5], kw = rnd() % 3 ? k : ks[rnd() % 5], C = cs[rnd() % 5], s = 1 + rnd() % 2, H = k + rnd() % 12, W = kw + rnd() % 12;
+		int OH = (H - k) / s + 1, OW = (W - kw) / s + 1, nn = k * kw;
+		uint8_t *x0 = malloc((size_t)H * W * C + 32), *y0 = malloc((size_t)OH * OW * C + 32), *r = malloc((size_t)OH * OW * C);
+		uint8_t *x = (uint8_t *)(((uintptr_t)x0 + 15) & ~(uintptr_t)15), *y = (uint8_t *)(((uintptr_t)y0 + 15) & ~(uintptr_t)15);
+		int mode = rnd() % 3;
+
+		if (nn > 16 || (nn & (nn - 1)))
+			goto next;
+		for (long i = 0; i < (long)H * W * C; i++)
+			x[i] = mode == 0 ? (uint8_t)rnd() : mode == 1 ? 255 : (rnd() & 1 ? 255 : 0);
+		for (int oy = 0; oy < OH; oy++)
+			for (int ox = 0; ox < OW; ox++)
+				for (int c = 0; c < C; c++) {
+					int a = nn / 2;
+
+					for (int ky = 0; ky < k; ky++)
+						for (int kx = 0; kx < kw; kx++)
+							a += x[(((long)oy * s + ky) * W + ox * s + kx) * C + c];
+					r[((long)oy * OW + ox) * C + c] = (uint8_t)(a / nn);
+				}
+		memset(y, 0x55, (size_t)OH * OW * C);
+		if (mx2_avgpool(x, H, W, C, k, kw, s, y) == 0) {
+			done++;
+			if (memcmp(y, r, (size_t)OH * OW * C)) {
+				printf("DIFF avgpool %dx%d/%d C %d on %dx%d mode %d\n", k, kw, s, C, H, W, mode);
+				bad++;
+			}
+		}
+next:
+		free(x0), free(y0), free(r);
+	}
+	printf("mx2test: avgpool %d cases (%d on the vector path), %d differ\n", cases, done, bad);
+	return bad;
+}
+
 int main(int argc, char **argv)
 {
 	int cases = argc > 1 ? atoi(argv[1]) : 300, bad = 0, done = 0;
@@ -390,6 +432,7 @@ int main(int argc, char **argv)
 	bad += rq_test(cases);
 	bad += qsum_test(cases);
 	bad += fit_test();
+	bad += ap_test(cases);
 	printf("mx2test: %d cases, %d differ%s\n", done, bad, CONV_HAVE_MXU2 ? " (MXU2 kernel)" : " (portable)");
 	return bad != 0;
 }

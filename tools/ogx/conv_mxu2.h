@@ -69,6 +69,10 @@ void mx2_requant_fit(const int32_t *S, int npx, int noc, const int32_t *B, const
  * (dense) or [ky][kx][oc] (ic = 1, depthwise) */
 int mx2_qsum_safe(const int8_t *w, int taps, int oc, int ic, const int32_t *B, const int32_t *T);
 
+/* average pool, no padding: y = (sum + n / 2) >> log2(n) for a power-of-two n = kh * kw <= 16, 16 | C, x and y 16-byte aligned.
+ * Returns 0 when done, -1 when the shapes do not qualify (the caller runs its scalar loop). Byte-equal to that loop (mx2test). */
+int mx2_avgpool(const uint8_t *x, int H, int W, int C, int kh, int kw, int stride, uint8_t *y);
+
 /* depthwise conv + table requant, fused (oc % 16 == 0, no -128 weight): w = [ky][kx][oc]. The prepared data owns copies of w, B, Fl. */
 struct mx2dw {
 	int8_t *w, *wi;
