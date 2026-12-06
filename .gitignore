@@ -61,3 +61,5 @@ tools/onna/vaddtest.mips
 tools/onna/mxu3test.mips
 tools/onna/vrqbench.mips
 tools/onna/rqbench.mips
+tools/ogx/ogxdec5
+tools/ogx/ogxdec5.mips
