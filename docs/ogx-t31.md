@@ -75,17 +75,17 @@ Extra tests: `mx2test` also checks `mx2_requant_lut` against `nna_requant_silu` 
 **Tried and dropped: an exact integer requant.** `V*Fl` in 64-bit fixed point with a proven error bound and a float fallback within 32/4096 of a rounding tie (the tie test fails below margin 16 and the analytical bound is ~17.6, so 32 was safe) was bit-exact (20,000 random + tie-aimed cases, host and v3) but **slower** than the float clamp + `cvt.w.s` version on the v3 (59 vs 49 ns/element; a loads-and-store-only loop is already 10 ns/element): the 64-bit multiply and shift cost more than this FPU's `cvt`. The T31 core is slow at everything scalar, so requant needs SIMD (MXU2 `MULQ.w` with a per-channel pre-shift, or moving the requant into the conv epilogue) to get below ~49 ns, not a different scalar formulation.
 Not done: rvd-integrated figures (M3).
 
-## Parity: what "OGX replaces the legacy runtime" means (proposed; tolerances are the user's)
+## Parity: what "OGX replaces the legacy runtime" means (proposed; tolerances to be decided)
 Until a row passes, onnaq/ojzdl stay the shipping path on that chip, per shipped model. "Frozen" = no new features, bug fixes continue;
 all three runtimes coexist meanwhile (longer on the T31).
 
 | Measure (existing repo yardsticks) | Bar for OGX vs the legacy runtime |
 |---|---|
-| Accuracy | full-val mean AP50 (the 6,223-image set; yoloxn v1 = .501 on T31 exact) within a tolerance the user sets |
+| Accuracy | full-val mean AP50 (the 6,223-image set; yoloxn v1 = .501 on T31 exact) within a tolerance to be decided |
 | Speed in rvd | network + preprocessing + decode no slower than legacy (onnaq yoloxn ~75 ms in rvd on the v4) |
 | Memory | no more than the legacy runtime's nmem (docs/benchmark.md) |
 | Integration | one raptor-hal backend with the same API, builds for both chips |
-| Stability | tasks.md's bar ("no reset in 15 min") extended to a soak of N hours (N: the user's) |
+| Stability | tasks.md's bar ("no reset in 15 min") extended to a soak of N hours (N to be decided) |
 | Conformance | `tools/conform.py` / `backendcmp.py` pass |
 
 ## How a shipped model gets into OGX
@@ -133,7 +133,7 @@ float ONNX person 30.2, pet 19.3, vehicle 18.0 (mean 22.5); **OGX 30.5 / 20.8 / 
 score calibration, not worse detection. Absolute numbers are low because COCO is not the model's domain; the release's AP50s (.50 mean) come from its own data-v2 val set, which is not on this host.
 Paired bootstrap over the 1,200 images (200 resamples): mean AP50 OGX minus onnaq = -0.2 points, 95% [-1.2, +0.8]. So: no measurable AP50 difference on 3 of 4 classes on COCO.
 **Package is untested** (COCO has no such class; the float model fires only 20 times on class 2 at >= 0.3 here, all false positives) and it is the class the release calls fragile under T41 PTQ.
-Speed in rvd end to end, memory and soak are also unmeasured. Whether this meets parity, and whether an in-domain set is needed, is the user's call.
+Speed in rvd end to end, memory and soak are also unmeasured. Whether this meets parity, and whether an in-domain set is needed, is to be decided.
 
 **T110 (T41NQ, NNA, `tools/onna/yoloxrun.sh`, rvd stopped and restored, 2026-12-04):** OGX heads are bit-identical to the host CPU run (frame 400, and after 20 runs in one
 process); all 114 fused requants 0 bytes differ; device detections on 60 frames identical to the host's. Steady state **OGX 59 ms/frame** (conv 54 ms,
