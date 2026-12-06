@@ -31,7 +31,7 @@ static int rq_test(int cases)
 		int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * noc), B[70];
 		float Fl[70];
 		uint8_t *a = malloc((size_t)npx * noc), *b = malloc((size_t)npx * noc);
-		int mag = rnd() % 4;
+		int mag = rnd() % 6;
 
 		for (int i = 0; i < 32; i++)
 			raw[32 + i] = (int16_t)(rnd() % 30000 - 2000), raw[i] = (int16_t)(rnd() % 8000 - 3000);
@@ -39,10 +39,12 @@ static int rq_test(int cases)
 		nna_silu_lut(&tb, lut);
 		for (int c = 0; c < noc; c++) {
 			B[c] = (int32_t)(rnd() % 200000) - 100000;
-			Fl[c] = (float)(1 + rnd() % 100000) / 100000.0f * (mag == 0 ? 0.001f : mag == 1 ? 0.02f : mag == 2 ? 1.0f : 300.0f);
+			Fl[c] = (float)(1 + rnd() % 100000) / 100000.0f * (mag == 0 ? 0.001f : mag == 1 ? 0.02f : mag == 2 ? 1.0f : mag == 3 ? 300.0f : mag == 4 ? 1e-12f : 1e9f);
 		}
 		for (long i = 0; i < (long)npx * noc; i++)
 			S[i] = (int32_t)(rnd() % 4 ? (int)(rnd() % 400000) - 200000 : (int)(rnd() << 8) >> (rnd() % 8));
+		for (long i = 0; i < (long)npx * noc; i += 5)	/* |S + B| beyond 2^24: int -> float rounds */
+			S[i] = (int32_t)(((unsigned)rnd() << 8) ^ rnd());
 		if (n & 1)	/* aim sums at x = k + 0.5 (rounding ties), +-2 codes, incl. huge V when Fl is tiny */
 			for (long i = 0; i < (long)npx * noc; i++) {
 				int c = (int)(i % noc);
