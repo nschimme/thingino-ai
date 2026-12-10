@@ -61,9 +61,11 @@ Options:
                                  heads: first trained in float on our classes (teacher stage), then it
                                  teaches both the float stage and QAT. qat/teacher.py. GPU memory: see
                                  docs/distillation.md (16 GB: yolox_s; 32 GB+ or unified memory: yolox_m / l)
-                      yolov9_s | yolov9_m | yolov9_c  (yolov9t only)
+                      yolov9_s | yolov9_m | yolov9_c  (yolov9t, or yoloxn / yoloxt / mnv4n via an anchor-head adapter)
                                  a bigger MIT YOLOv9 (MultimediaTechLab/YOLO v1.0-alpha) fine-tuned in
                                  float on our classes first, then teaching yolov9t via DFL KL + class BCE
+    --teacher-ckpt P  yolov9_* teacher (any student): load this fine-tuned teacher_best.pt instead of
+                      training the teacher (phase 0)
     --kd W            weight of the distillation loss (default 1.0)
     --no-ema          disable ModelEMA during yolov9t float training (enabled by default)
     --teacher-epochs N  teacher stage epochs (default 30)
@@ -898,14 +900,18 @@ def export_ogx_stage(a, net, onnx_path, data_root, out, dev, limit):
     base_cmd = [sys.executable, conv_py, onnx_path, ogx_out + '.tmp',
                 '--cal', cal_dir, '--eval', eval_dir, '--scales', scales_path,
                 '--kmax', '5', '--zp', 'fit', '--act', ogx_act, '--check', '3']
+    if getattr(net, 'act', 'silu') == 'relu':      # ReLU net: the T31 6-bit / QSUM path (docs/ogx-results.md)
+        base_cmd += ['--target', 't31']
     env = dict(os.environ)
     if arg(a, '--calib', None):
         env['OGX_NOGRAY'] = '1'
     print('  converting ONNX -> OGX (%d calibration frames from %s, act=%s)' % (len(frames), src, ogx_act))
     strict_ok = True
     r = subprocess.run(base_cmd + ['--strict'], env=env, capture_output=True, text=True)
-    if r.returncode and ogx_act == 'pwl' and 'per-layer assertions failed' in (r.stderr or ''):
-        print('  note: --act pwl exceeded convert.py --strict 1.05 LSB bound; retrying without --strict (try --ogx-act lut for exact SiLU LUTs)')
+    relu_t31 = getattr(net, 'act', 'silu') == 'relu'
+    if r.returncode and (ogx_act == 'pwl' or relu_t31) and 'per-layer assertions failed' in (r.stderr or ''):
+        print('  note: %s exceeded convert.py --strict 1.05 LSB bound; retrying without --strict%s'
+              % ('--target t31' if relu_t31 else '--act pwl', '' if relu_t31 else ' (try --ogx-act lut for exact SiLU LUTs)'))
         strict_ok = False
         r = subprocess.run(base_cmd, env=env, capture_output=True, text=True)
     if r.stdout:
@@ -955,15 +961,15 @@ def main(a):
     if '--classes' in a:                        # read by qat/train.py at import: set it before that
         os.environ['THINGINO_AI_CLASSES'] = arg(a, '--classes', None)
     if '--input' in a:
-        if arch not in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t'):
-            raise SystemExit('--input needs --arch yoloxn, yoloxt, mnv4n or yolov9t (persondet and yolon are fixed 416x320 graphs)')
+        if arch not in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t', 'yolov9n'):
+            raise SystemExit('--input needs --arch yoloxn, yoloxt, mnv4n, yolov9t or yolov9n (persondet and yolon are fixed 416x320 graphs)')
         os.environ['THINGINO_AI_INPUT'] = arg(a, '--input', None)
     from train import ARCHS, needs_float_stage, is_ogx_arch, CLASSES as selected
     CLASSES[:] = selected
     if arch not in ARCHS:
         raise SystemExit('--arch must be one of %s' % ', '.join(ARCHS))
-    if arch in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t') and '--init' not in a:
-        init = {'yoloxn': 'yolox', 'yoloxt': 'yolox', 'mnv4n': 'mnv4', 'yolov9t': 'yolov9'}[arch]
+    if arch in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t', 'yolov9n') and '--init' not in a:
+        init = {'yoloxn': 'yolox', 'yoloxt': 'yolox', 'mnv4n': 'mnv4', 'yolov9t': 'yolov9', 'yolov9n': 'scratch'}[arch]
     if init not in ARCHS[arch]:
         raise SystemExit('--arch %s takes --init %s' % (arch, ' or '.join(ARCHS[arch])))
     ogx_only = is_ogx_arch(arch)
@@ -985,8 +991,8 @@ def main(a):
         if '--t41-from' in a:
             raise SystemExit('--t41-from is not used with --arch %s (float -> OGX only)' % arch)
     else:
-        if distill in V9_TEACHERS:
-            raise SystemExit('--distill %s needs --arch yolov9t' % distill)
+        if distill in V9_TEACHERS and arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
+            raise SystemExit('--distill %s needs --arch yolov9t, yoloxn, yoloxt or mnv4n' % distill)
         if t41_from(a) == 'float' and not needs_float_stage(arch, init):
             raise SystemExit('--t41-from float needs a float stage (--init yolox, mnv4 or scratch)')
         if distill == 'float' and not needs_float_stage(arch, init):
@@ -1076,17 +1082,23 @@ def main(a):
         from train import train_float_ogx, float_start_net, model_conf
         tnet = None
         if distill in V9_TEACHERS:
-            print('  phase 0: teacher %s, float fine-tune on our classes, %d epochs' % (distill, te))
             tnet = yolov9.build_teacher(distill, CLASSES, train_mod.H, train_mod.W)
-            train_float_ogx(data_root, run_dir, epochs=te, bs=arg(a, '--teacher-bs', bs),
-                            lr=arg(a, '--teacher-lr', 1e-3), limit=limit, workers=workers, dev=dev,
-                            progress=make_progress(status, te), arch=arch, init='yolov9',
-                            start_net=tnet, tag='teacher', use_ema=use_ema)
-            status.done()
-            tb_path = os.path.join(run_dir, 'teacher_best.pt')
-            tl_path = os.path.join(run_dir, 'teacher_last.pt')
-            tck = torch.load(tb_path if os.path.exists(tb_path) else tl_path, map_location='cpu', weights_only=True)
-            tnet.load_state_dict(tck['net'] if os.path.exists(tb_path) else tck.get('ema', tck['net']))
+            ck_arg = arg(a, '--teacher-ckpt', None)
+            if ck_arg:                          # a teacher already fine-tuned on our classes: skip phase 0
+                print('  phase 0: teacher %s loaded from %s (no teacher training)' % (distill, ck_arg))
+                tck = torch.load(ck_arg, map_location='cpu', weights_only=True)
+                tnet.load_state_dict(tck['net'] if 'best' in os.path.basename(ck_arg) else tck.get('ema', tck['net']))
+            else:
+                print('  phase 0: teacher %s, float fine-tune on our classes, %d epochs' % (distill, te))
+                train_float_ogx(data_root, run_dir, epochs=te, bs=arg(a, '--teacher-bs', bs),
+                                lr=arg(a, '--teacher-lr', 1e-3), limit=limit, workers=workers, dev=dev,
+                                progress=make_progress(status, te), arch=arch, init='yolov9',
+                                start_net=tnet, tag='teacher', use_ema=use_ema)
+                status.done()
+                tb_path = os.path.join(run_dir, 'teacher_best.pt')
+                tl_path = os.path.join(run_dir, 'teacher_last.pt')
+                tck = torch.load(tb_path if os.path.exists(tb_path) else tl_path, map_location='cpu', weights_only=True)
+                tnet.load_state_dict(tck['net'] if os.path.exists(tb_path) else tck.get('ema', tck['net']))
             tnet.source = distill
         if tnet is not None:
             print('  phase 1: student %s, %d epochs, distilled from %s (kd=%g)' % (arch, epochs, distill, kd_w))
@@ -1132,7 +1144,7 @@ def main(a):
             settings=dict(epochs=epochs, bs=bs, lr=lr, workers=workers, limit=limit, init=init, arch=arch,
                           input='%dx%d' % (train_mod.W, train_mod.H), min_box=arg(a, '--min-box', 12),
                           distill=distill, kd=kd_w if distill != 'none' else 0,
-                          teacher_epochs=te if distill in V9_TEACHERS else 0, ema=use_ema,
+                          teacher_epochs=te if (distill in V9_TEACHERS and not arg(a, '--teacher-ckpt', None)) else 0, ema=use_ema,
                           ogx_act=ogx_act, ogx_eval=ogx_eval),
             classes=CLASSES,
             dataset=counts, selftest=st,
@@ -1179,6 +1191,31 @@ def main(a):
     fe = arg(a, '--float-epochs', 1 if quick else (120 if init == 'scratch' else 80))
     te = arg(a, '--teacher-epochs', 1 if quick else 30)
     tnet = qteacher = None
+    if distill in V9_TEACHERS:                  # phase 0: a YOLOv9 teacher (DFL heads) for the anchor-head student
+        import torch, yolov9
+        import train as train_mod
+        from graphnet import STOCK_ANCHORS
+        from train import train_float_ogx
+        v9 = yolov9.build_teacher(distill, CLASSES, train_mod.H, train_mod.W)
+        ck_arg = arg(a, '--teacher-ckpt', None)
+        if ck_arg:                              # reuse a teacher already fine-tuned on our classes (skips phase 0)
+            print('  phase 0: teacher %s loaded from %s (no teacher training)' % (distill, ck_arg))
+            tck = torch.load(ck_arg, map_location='cpu', weights_only=True)
+            v9.load_state_dict(tck['net'] if 'best' in os.path.basename(ck_arg) else tck.get('ema', tck['net']))
+        else:
+            print('  phase 0: teacher %s, float fine-tune on our classes, %d epochs' % (distill, te))
+            train_float_ogx(data_root, run_dir, epochs=te, bs=arg(a, '--teacher-bs', bs),
+                            lr=arg(a, '--teacher-lr', 1e-3), limit=limit, workers=workers, dev=dev,
+                            progress=make_progress(status, te), arch='yolov9t', init='yolov9',
+                            start_net=v9, tag='teacher', use_ema=True)
+            status.done()
+            tb_path = os.path.join(run_dir, 'teacher_best.pt')
+            tl_path = os.path.join(run_dir, 'teacher_last.pt')
+            tck = torch.load(tb_path if os.path.exists(tb_path) else tl_path, map_location='cpu', weights_only=True)
+            v9.load_state_dict(tck['net'] if os.path.exists(tb_path) else tck.get('ema', tck['net']))
+        v9.source = distill
+        tnet = yolov9.AnchorTeacher(v9, STOCK_ANCHORS, len(CLASSES))
+        qteacher = tnet
     if distill in TEACHERS:                     # phase 0: the teacher learns our classes (float), then is frozen
         import teacher as teacher_mod
         from graphnet import STOCK_ANCHORS
@@ -1260,7 +1297,7 @@ def main(a):
                       input='%dx%d' % (train_mod.W, train_mod.H), min_box=arg(a, '--min-box', 12),
                       float_epochs=fe if needs_float_stage(arch, init) else 0,
                       distill=distill, kd=kd_w if distill != 'none' else 0, t41_from=t41_from(a),
-                      teacher_epochs=te if distill in TEACHERS else 0),
+                      teacher_epochs=te if (distill in TEACHERS or (distill in V9_TEACHERS and not arg(a, '--teacher-ckpt', None))) else 0),
         classes=CLASSES,
         dataset=counts, selftest=st,
         best=dict(epoch=ck['epoch'], mean_ap50=round(best, 4), model_md5=hashlib.md5(data).hexdigest(),

@@ -25,6 +25,8 @@ try:
     _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
+if _HAS_TRITON and getattr(torch.version, 'hip', None):
+    _HAS_TRITON = False         # the colour-jitter kernels use CUDA's __nv_rintf, which Triton's AMD backend rejects: torch fallback
 
 
 def _is_cuda(dev):
@@ -690,8 +692,9 @@ def yolon_template_path():
 
 
 ARCHS = {'persondet': ('persondet', 'scratch'), 'yolon': ('persondet',), 'yoloxn': ('yolox', 'scratch'),
-         'yoloxt': ('yolox', 'scratch'), 'mnv4n': ('mnv4', 'scratch'), 'yolov9t': ('yolov9', 'scratch')}
-OGX_ARCHS = ('yolov9t',)
+         'yoloxt': ('yolox', 'scratch'), 'mnv4n': ('mnv4', 'scratch'), 'yolov9t': ('yolov9', 'scratch'),
+         'yolov9n': ('scratch',)}      # yolov9n: native YOLOv9-style ReLU net sized for the T31 (yolov9.py variant n_d)
+OGX_ARCHS = ('yolov9t', 'yolov9n')
 
 
 def is_ogx_arch(arch):
@@ -720,6 +723,9 @@ def calib_images(root, n=32, split='train'):
 def float_start_net(arch, init, root=None):
     """The float network (BatchNorm on, quantisation off) the float stage starts from. root: the
     dataset, for archs whose start needs calibration images (mnv4n's offsets)."""
+    if arch == 'yolov9n':
+        import yolov9
+        return yolov9.scratch_float(CLASSES, H, W, variant=yolov9.T31_VARIANT)
     if arch == 'yolov9t':
         import yolov9
         if init == 'yolov9':
