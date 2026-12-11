@@ -43,6 +43,7 @@ Repeat: `ogx-t31.mips -e mxu2 -T -n 12 model.ogx input.rgb out` (`-TT` per op) a
 | yoloxn v1 (QSUM, 8-bit) | **134.1–135.2 ms mean** (133.2 ms min steady; 136.3 ms w/o concat alias) | **93.7 min / 94.7 avg** (was 101.3 / 102.8) | **1.42–1.43x** |
 | yoloxn v1 (`act 3`, 8-bit) | **139.5 ms mean** (142.0 ms w/o concat alias) | | |
 | yolov9-t (SiLU) | **280.9–284.1 ms mean** (A/B concat alias `282.7–284.1` vs `280.7–282.8 ms`; concat `5.17 -> 4.08 ms`, arena `800 -> 772 KB`) | not measured (whether ojzdl can run it is unverified) | |
+| yolov9n `n_d` (native ReLU, 384x224, distilled, `--target t31`, 6-bit PTQ; run `open3-yolov9n-384x224-kd-yolov9_m-r1`) | **92.5–93.9 ms mean** over 4 runs of `-n 12` (92.7 ms steady-state runs; conv 86.1 ms = 92.4 %, concat 3.1 ms; arena 672 KB) | not applicable (no `.bin`) | |
 
 *(Unvectorized QSUM ran 350–400 ms before `qs_fit_rcp`.)*
 
@@ -61,6 +62,7 @@ Every step kept all heads MD5-identical to `-e cpu` and `mx2test` at 0 differenc
 - **yolov9-t**: 95.7% recall against the float model's own detections (300 COCO images, t = 0.6); a second host measured 95.2% [91.6, 97.3].
 - **yoloxn** (labelled AP50 on 1,200 COCO val2017 images, person / pet / vehicle mean; boxes scaled to the 416x320 stretch): float 22.5 (NV12 22.3), OGX 8-bit 22.7 (prior `act 3`: 23.0 RGB, 22.8 NV12), `onnaq` 23.1, `ojzdl` (5-bit QAT `.bin`) 22.1 (30.4 / 18.4 / 17.6), OGX `--target t31` 6-bit PTQ 23.2 (30.2 / 21.1 / 18.3; 110/111 QSUM convs = 95.7% MACs within int16 accumulator budget), OGX 5-bit PTQ 20.4 (27.7 / 17.2 / 16.3). Prior `act 3` paired bootstrap of OGX minus onnaq gave -0.2 points, 95% [-1.2, +0.8]; COCO is not the model's domain, so the absolute values are low.
 - **yoloxt**, in-domain calibration (the 100 frames the venus `.bin` was calibrated on), 1,500 val frames, person / pet / vehicle AP50: float .661 / .840 / .622, onnaq .649 / .824 / .607, OGX .662 / .830 / .622 (prior `act 3`: .659 / .831 / .622). On 999 own-camera frames, person AP50: float .732, onnaq .701, OGX .718 (prior `act 3`: .728). With COCO calibration instead the head SQNR is about 4.5 dB lower, so calibrate on in-domain frames.
+- **yolov9n `n_d`** (distilled from the `yolov9_m` teacher, 40 epochs, 384x224, person / pet / vehicle AP50): float on the 3,000-image val split 0.565 / 0.799 / 0.512 (mean 0.625); on the 600 frames used for the int8 check, float 0.585 / 0.853 / 0.547 (mean 0.662) and OGX int8 (`--target t31`, NumPy golden on the host) 0.585 / 0.776 / 0.539 (mean 0.633), so quantisation cost about 3 points without QAT. On the T31 the model loads and all 129 convs match the CPU executor (`-c`: 0 of every checked byte differ) on one test frame. Not measured: AP50 on the camera, the full 6,223-image val set, and a same-frames comparison with `yoloxn`.
 - OGX scores track the float model; the venus `.bin` scores run about 0.06 lower. Thresholds tuned for one runtime must be retuned for the other.
 
 ## Exactness (what `tools/onnx2ogx/gate.sh` checks; `gate.sh list` names every stage)

@@ -1,7 +1,7 @@
 # Hand-off: yolov9n (native YOLOv9-style, ReLU) for the T31 — benchmark on the 1080 Ti machine
 
 Branch `train/yoloxn-v9-kd` (fork `nschimme/thingino-ai`). Written 2026-12-10 for a fresh session on a Windows + WSL2 machine with a
-GTX 1080 Ti. Nothing here has been trained to an accuracy result yet.
+GTX 1080 Ti. Results of the first run are in "Results (2026-12-10)" at the end.
 
 ## Goal
 A **native YOLOv9-style** detector (GELAN / RepNCSPELAN blocks, DFL head, no YOLOX parts) that runs **under 100 ms on the T31** (Wyze Cam v3)
@@ -50,7 +50,27 @@ recall agreement even on the QAT-trained yoloxn (8-bit ~95 % vs `--target t31` ~
 in-house fake-quant QAT mirroring `tools/onnx2ogx/quant.py` + `convert.py` (see the yolov9t QAT plan) before it can beat 0.578 on the T31.
 The final comparison must be the 6-bit OGX model on the **full 6,223-image val set**, not `report.json`'s 600-frame eval.
 
+## Results (2026-12-10)
+First run on the GTX 1080 Ti (WSL2, 4 CPU cores, 15 GB RAM): `open3-yolov9n-384x224-kd-yolov9_m-r1`, 40 epochs, `--bs 64`, distilled from Paul's
+fine-tuned `yolov9_m` (`--teacher-ckpt`, epoch 26, AP50 0.782), 11 h 56 min.
+
+| | person | pet | vehicle | mean AP50 |
+|---|---|---|---|---|
+| float, 3,000-image val split (best epoch 39) | 0.565 | 0.799 | 0.512 | **0.625** |
+| float, same 600 frames as the int8 check | 0.585 | 0.853 | 0.547 | 0.662 |
+| OGX int8 `--target t31` (NumPy golden), 600 frames | 0.585 | 0.776 | 0.539 | 0.633 |
+
+- **T31 (Wyze Cam v3, `ogx-t31.mips -e mxu2 -T -n 12`, `S31raptor` stopped):** **92.5–93.9 ms** mean (92.7 ms steady runs), 384x224, arena 672 KB;
+  `-c` checks 129 convs, 0 bytes differ. The untrained net measured 84–86 ms, so the trained weights cost ~8 ms more; rvd adds ~10 ms on top.
+- **Not done:** AP50 on the camera, the full 6,223-image val set, a same-frames comparison with yoloxn (the bar is 0.578 there), a same-session yoloxn timing.
+  The float 0.625 is only 1.5 points above yoloxn's ~0.61 (3k split), and 6-bit PTQ cost ~3 points on 600 frames, so a win over yoloxn on the camera is not shown.
+- **Speed on the 1080 Ti (3k slice, fp32, no teacher):** ~83 img/s at bs 32, ~91 at bs 64, ~94 at bs 128, ~99 at bs 192; the CPU data loader is not the limit
+  (3 workers = 4). The `yolov9_m` teacher forward runs at ~220 img/s; with it the student trains at ~66 img/s (17 min 45 s per 69,854-image epoch, bs 64).
+- **Pascal setup that was needed:** the cu126 wheel has no `sm_61` entry but its `sm_60` binaries run on the card. Uninstall `triton` from the venv (it does not
+  support Pascal, and the fused kernels fall back to PyTorch). Set `TORCHDYNAMO_DISABLE=1` for real runs: `torch.compile` fails with `GPUTooOldForTriton`, and
+  the `--quick` smoke test is too short to trigger it, so it passes while the full run crashes.
+
 ## Things not to do
-- Don't touch the cameras unless asked (Wyze v3 192.168.0.39, v4 192.168.0.74 are the owner's; they need `S31raptor` stopped for timing).
+- Don't touch the cameras unless asked (the Wyze v3 and v4 are the owner's; they need `S31raptor` stopped for timing).
 - Don't push to `upstream` (Small6oy); `origin` is the fork.
 - Don't use `torch.compile` for the benchmark (Triton is not available on every target here).
