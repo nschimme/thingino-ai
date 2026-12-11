@@ -14,7 +14,7 @@ come from the PR #105 test runs on a T110 board and on Wyze Cam v3 (T31) and v4 
 | yolov9t r2 / r3 / r4 | our trained `--arch yolov9t`, person / pet / vehicle, 280 ops, 7.4 MB (`lut`) or 2.2 MB (`pwl`); r2 / r3 at 416x320, r3 and r4 distilled from YOLOv9-M, r4 at 384x224 (0.80 GMAC) ([pretrained.md](pretrained.md)) | MIT | `ogx/detect-yolov9t-person-pet-vehicle-416x320/v1` (r2), `/v2` (r3), `ogx/detect-yolov9t-person-pet-vehicle-384x224/v1` (r4) |
 
 ## T41 (NNA), network time
-Repeat: `tools/ogx/ogxrun.sh` / `yoloxrun.sh` (`ogx-nna.mips -e nna -T -n 20`; `-c` checks every fused requant against the CPU one).
+Repeat: `tools/ogx/ogxrun.sh` / `yoloxrun.sh` (`ogx-nna.mips -e nna -T -n 20`; `-c` checks every fused requant against the CPU one); the whole chain in one process with `pipeline.mips -e nna -d dfl` (DFL heads) or `-d anchor` (yoloxn heads), `--conf` for the score threshold.
 
 | Model | Board | OGX (ms) | Prior `act 3` (ms) | onnaq on the venus `.bin` |
 |---|---|---|---|---|
@@ -31,6 +31,8 @@ The trained yolov9t rows ran on a live Wyze Cam v4 with `rvd` stopped but the ot
 
 One process, yoloxn on the T110 (`pipeline -e nna`: NV12 640x360 -> RGB 416x320 `ojzdl_resize_nv12` 3.3 ms + `nn_run` + decode 2.1 ms):
 **37.5 ms median per frame** (was 55.5 ms before QSUM became the default).
+
+One process, yolov9t r4 `pwl` on the T41 (2026-12-11, `pipeline -e nna -d dfl -n 30`: NV12 640x360 -> RGB 384x224 + `nn_run` + DFL decode + NMS in one process, `rvd` stopped, three runs of 30 frames): resize 2.9 ms, `nn_run` median 53.0-53.5 (p95 56.4-57.9, worst 70.1 once), decode + NMS 0.27 ms, **total median 56.2-56.8 ms (p95 59.6-61.9)** — under the 71 ms goal with ~14 ms of headroom. The first frame (cold weight upload) takes 170-243 ms and is reported alone. With `rvd` streaming (its own detector off) the same chain measures `nn_run` ~70-71 ms and total ~74-75 ms, the CPU shared with the stream as in the yoloxt soak below. The six heads are bit-exact against the host `-e cpu` run (6/6 md5 on the camera), the pipeline's detections equal `ogxdec -m dfl` on the same heads (158 at conf 0.0 on the synthetic frame set), and `-c` reports 0 differ on every fused-requant op (the model runs the `act 3` PWL-table path through the fused requant, not the `act 5` LUT).
 
 ReLU and linear convs now always emit QSUM (`act 6`, [ogx-format.md](ogx-format.md)), letting the T41 NNA requantize inside the engine
 like the venus runtime (and vectorized via exact reciprocals on the T31 MXU2).
