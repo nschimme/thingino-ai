@@ -89,6 +89,45 @@ new binary ran interleaved; times are per run, without each process's first run.
 
 `ojzdl` on the shipped `yoloxn-v1_t31.bin` on the same board, same session: 81.2 ms (fastest of 20).
 
+### T31 yolov9n: fused head convs, vectorized pools, concat at the bandwidth wall (2026-12-11/12)
+`yolov9n` ReLU 6-bit PTQ (`yolov9n-r1.ogx`, 384x224) on the Wyze Cam v3, `ogx-t31.mips -e mxu2`, raptor stopped,
+interleaved A/B against the pre-change binary (`da85bba`), `-n 20`, 3 rounds. All six head MD5s stayed identical to the
+baseline throughout, and every `-c` check is 0 differ.
+
+Kept:
+- **Fused A_HEAD head convs** (`mx2_pw_head`): the int16-weight `PWI_CHUNK` dot feeds the `S + B` then `* Fl` epilogue
+  per 4 px x 16 oc block (8 `LU1Q` + 16 `ADD.w` + 16 `V_CVTS` + 16 `V_FMUL` + 16 `SU1Q`, scalar C tail for `npx % 4`),
+  gated on `A_HEAD`, `groups == 1`, `oc % 16 == 0`, 1x1 s1, dense input. The three head convs went 3.6 -> 2.5 ms
+  (op180 2.32 -> 1.68, op186 0.58 -> 0.35, op192 0.15 -> 0.08); `oc = 3` heads stay on the old sums + `mx2_head` path.
+- **avgpool pair unroll** (`mx2_avgpool`): for `C % 32 == 0`, 2 px x 2 chunks = 4 independent sum chains (v10-v29),
+  the old single-chain loop kept as the odd-`OW` tail. All five pools are k2x2 s1 with odd outputs (55x95, 27x47,
+  13x23). Category 1.72 -> 1.04 ms (op9 1.08 -> 0.62). Every accumulator must be initialized: MXU2 vector registers
+  are not zeroed in a running pipeline, and a standalone repro (fresh process) masks the bug.
+- **`mx2_maxpool5` MXU2 kernel**: separable like `nna_maxpool5` (column max into a scratch row, then row max), per
+  16 B chunk 5 `LU1Q` + 4 `MAXS.b` + `SU1Q`. `MAXS.b`/`MINS.b` are signed, so inputs are XOR-0x80-biased and the
+  result unbias once. Category 0.87 -> 0.09 ms.
+- **3x3 dot loop swap** (`mx2_dot4x4_3x3`): px-outer / o-inner, so the input stream is read once instead of `co/4`
+  times. Neutral to slightly positive (top-8 ops ~-0.4 ms, op56 -7.5%); kept for the traffic reduction.
+
+Tried and dropped:
+- **Concat copy unroll**: 4-row unrolled `LU1Q`/`SU1Q` (loads before stores, 8 GP registers) was bit-exact but changed
+  nothing (op7 1.063 -> 1.064 ms). Bulk `memcpy` of the same size measures 0.74 GB/s on this board: the concat copy
+  (688 KB moved by op7) is at the DRAM wall, not latency-bound, and no kernel change can beat it. Reverted.
+- **Concat aliasing extension**: 12 of 27 concat inputs already alias into the output via `plan_concat_alias`; the
+  rest are blocked by `consumers > 1` (structural: other consumers need dense input) or non-conv producers
+  (T_SLICE/T_ADD/T_MAXPOOL/T_RESIZE write dense output). The only meaningful remaining candidate (op7's slice input)
+  is worth ~0.4 ms for kernel surgery on every non-conv producer. Not worth it.
+- **1x1 QSUM ILP**: `PWQ32_CHUNK` already runs 16 independent accumulators per step at 0.64 Gop/s, above the 3x3
+  family's rate; there is no dependency chain left to hide.
+- **3x3 weight hoisting** into registers across the px loop: 36-144 weight vectors per o group (3 ky x nc_row x 4),
+  far beyond the free vector registers.
+- **3x3 int16 accumulation fusion**: a 9-tap x ic dot exceeds uint16 (and saturating int16 would break bit-exactness
+  against the CPU executor), which is why the C3 kernel accumulates in int32.
+
+Full chain (`pipeline-t31.mips -e mxu2 -n 20 -d dfl`, NV12 input): nn_run median 83.3 -> **81.3 ms**, total
+86.9 -> **85.0 ms**, p95 92-107 -> 90-92 ms. Per-op category totals: conv 77.2 ms (93.2%), concat 2.6, avgpool 1.4,
+slice 0.7, add 0.7, resize 0.2, maxpool 0.1.
+
 ## Accuracy
 - **yolov9-t**: 95.7% recall against the float model's own detections (300 COCO images, t = 0.6); a second host measured 95.2% [91.6, 97.3].
 - **yoloxn** (labelled AP50 on 1,200 COCO val2017 images, person / pet / vehicle mean; boxes scaled to the 416x320 stretch): float 22.5 (NV12 22.3), OGX 8-bit 22.7 (prior `act 3`: 23.0 RGB, 22.8 NV12), `onnaq` 23.1, `ojzdl` (5-bit QAT `.bin`) 22.1 (30.4 / 18.4 / 17.6), OGX `--target t31` 6-bit PTQ 23.2 (30.2 / 21.1 / 18.3; 110/111 QSUM convs = 95.7% MACs within int16 accumulator budget), OGX 5-bit PTQ 20.4 (27.7 / 17.2 / 16.3). Prior `act 3` paired bootstrap of OGX minus onnaq gave -0.2 points, 95% [-1.2, +0.8]; COCO is not the model's domain, so the absolute values are low.
